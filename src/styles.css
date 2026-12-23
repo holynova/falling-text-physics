@@ -1,16 +1,16 @@
 :root {
-  --bg-paper: #faf9f6;
-  --bg-panel: #ffffff;
-  --bg-subtle: #f3f1ec;
-  --bg-subtle-hover: #eae6de;
-  --ink: #161514;
-  --ink-secondary: #5c5852;
-  --ink-muted: #8d877f;
-  --border: rgba(22, 21, 20, 0.09);
-  --border-strong: rgba(22, 21, 20, 0.16);
-  --accent: #c84b31;
-  --accent-soft: rgba(200, 75, 49, 0.1);
-  --accent-hover: #b23f27;
+  --bg-paper: #f4f1ea;
+  --bg-panel: #faf8f4;
+  --bg-subtle: #ede8df;
+  --bg-subtle-hover: #e3ddd1;
+  --ink: #2e2a26;
+  --ink-secondary: #686158;
+  --ink-muted: #938b80;
+  --border: rgba(46, 42, 38, 0.1);
+  --border-strong: rgba(46, 42, 38, 0.18);
+  --accent: #b85038;
+  --accent-soft: rgba(184, 80, 56, 0.11);
+  --accent-hover: #a1432d;
   --font-ui: "Noto Sans SC", "PingFang SC", "Hiragino Sans GB", -apple-system, BlinkMacSystemFont, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
   --radius-sm: 6px;
@@ -65,13 +65,23 @@ textarea:focus-visible {
   outline-offset: 2px;
 }
 
-/* Stage Container */
+/* Stage Container: true side-by-side flex split so the right panel NEVER overlaps the left canvas */
 .app-shell {
   position: relative;
+  display: flex;
+  flex-direction: row;
   width: 100vw;
   height: 100vh;
   overflow: hidden;
   background: var(--bg-paper);
+}
+
+.stage-wrap {
+  position: relative;
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 100%;
+  overflow: hidden;
 }
 
 .physics-canvas {
@@ -98,9 +108,9 @@ textarea:focus-visible {
   cursor: none;
 }
 
-/* Minimal Top Floating Chrome */
+/* Minimal Top Floating Chrome (scoped cleanly inside .stage-wrap) */
 .top-bar {
-  position: fixed;
+  position: absolute;
   top: 14px;
   left: 16px;
   right: 16px;
@@ -123,14 +133,11 @@ textarea:focus-visible {
   pointer-events: none !important;
 }
 
-.top-bar.drawer-open {
-  right: 364px;
-}
-
 .top-group {
   display: flex;
   align-items: center;
   gap: 6px;
+  flex-shrink: 0;
   pointer-events: auto;
 }
 
@@ -141,7 +148,7 @@ textarea:focus-visible {
   height: 34px;
   padding: 0 12px;
   border-radius: var(--radius-pill);
-  background: rgba(255, 255, 255, 0.82);
+  background: rgba(250, 248, 244, 0.86);
   border: 1px solid var(--border);
   backdrop-filter: blur(8px);
   font-size: 12px;
@@ -185,6 +192,12 @@ textarea:focus-visible {
   font-weight: 700;
   color: var(--ink);
   letter-spacing: 0.02em;
+}
+
+.active-mode-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink);
 }
 
 .version-tag {
@@ -278,20 +291,64 @@ a.bar-btn {
   background: #fcfbf9;
 }
 
-/* Effect Mode Strip */
-.mode-strip {
+/* Effect Mode Dock (Category Switch + Single-Row Mode Strip) */
+.mode-dock {
   display: flex;
   align-items: center;
-  gap: 2px;
+  gap: 4px;
   padding: 3px;
   border-radius: var(--radius-pill);
-  background: rgba(255, 255, 255, 0.86);
+  background: rgba(255, 255, 255, 0.88);
   border: 1px solid var(--border);
   backdrop-filter: blur(8px);
   box-shadow: 0 2px 10px rgba(22, 21, 20, 0.04);
   pointer-events: auto;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+}
+
+.cat-switch {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.cat-pill {
+  height: 28px;
+  padding: 0 10px;
+  border-radius: var(--radius-pill);
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-muted);
+  white-space: nowrap;
+  transition: background-color 150ms ease, color 150ms ease;
+}
+
+.cat-pill:hover {
+  color: var(--ink);
+}
+
+.cat-pill.active {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.dock-sep {
+  width: 1px;
+  height: 16px;
+  background: var(--border-strong);
+  flex-shrink: 0;
+}
+
+.mode-strip {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  min-width: 0;
   overflow-x: auto;
-  max-width: min(62vw, 600px);
   scrollbar-width: none;
 }
 
@@ -329,10 +386,10 @@ a.bar-btn {
   height: 34px;
   padding: 0 11px;
   border-radius: var(--radius-pill);
-  background: rgba(255, 255, 255, 0.86);
+  background: rgba(250, 248, 244, 0.88);
   border: 1px solid var(--border);
   backdrop-filter: blur(8px);
-  box-shadow: 0 2px 10px rgba(22, 21, 20, 0.035);
+  box-shadow: 0 2px 10px rgba(46, 42, 38, 0.035);
   font-size: 12.5px;
   font-weight: 500;
   color: var(--ink);
@@ -354,6 +411,13 @@ a.bar-btn {
   padding: 0;
 }
 
+.bar-btn.lang-btn {
+  padding: 0 10px;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
 .bar-btn.accent {
   background: var(--accent);
   border-color: var(--accent);
@@ -367,19 +431,27 @@ a.bar-btn {
 
 /* Subtle bottom-left interaction whisper hint */
 .stage-hint {
-  position: fixed;
+  position: absolute;
   left: 18px;
   bottom: 14px;
+  right: 24px;
   z-index: 15;
   font-size: 11.5px;
   color: var(--ink-muted);
   pointer-events: none;
   user-select: none;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   transition: opacity 220ms ease;
 }
 
 .stage-hint.is-hidden {
   opacity: 0;
+}
+
+.stage-hint.is-dark {
+  color: rgba(243, 241, 235, 0.56);
 }
 
 /* Exit Pure Blank Mode reveal button */
@@ -409,41 +481,140 @@ a.bar-btn {
   color: var(--ink);
 }
 
-/* Collapsible Right Inspector Drawer */
+/* Collapsible Right Effects & Tuning Studio Panel (flex sibling — never overlaps left stage!) */
 .drawer {
-  position: fixed;
-  top: 0;
-  right: 0;
-  bottom: 0;
-  width: 348px;
-  max-width: 92vw;
+  position: relative;
+  flex: 0 0 auto;
+  width: 0;
+  height: 100%;
   z-index: 25;
   background: var(--bg-panel);
-  border-left: 1px solid var(--border);
-  box-shadow: -12px 0 36px rgba(22, 21, 20, 0.05);
+  border-left: 1px solid transparent;
   display: flex;
   flex-direction: column;
-  transform: translateX(100%);
-  transition: transform 240ms cubic-bezier(0.22, 1, 0.36, 1);
+  overflow: visible;
+  transition: width 220ms cubic-bezier(0.22, 1, 0.36, 1), border-color 180ms ease;
 }
 
 .drawer.open {
-  transform: translateX(0);
+  width: 316px;
+  border-left-color: var(--border);
+  box-shadow: -8px 0 24px rgba(46, 42, 38, 0.035);
+}
+
+.drawer-inner {
+  width: 316px;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 160ms ease;
+}
+
+.drawer.open .drawer-inner {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.drawer.is-pure-hidden {
+  width: 0 !important;
+  border-left-color: transparent !important;
+}
+
+.drawer.is-pure-hidden .drawer-edge-handle {
+  opacity: 0;
+  pointer-events: none;
+}
+
+/* Tactile Edge Pull-Tab Handle attached to the left seam of the panel */
+.drawer-edge-handle {
+  position: absolute;
+  top: 50%;
+  left: 0;
+  transform: translate(-100%, -50%);
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-width: 22px;
+  padding: 11px 4px;
+  border-radius: 9px 0 0 9px;
+  background: rgba(250, 248, 244, 0.94);
+  border: 1px solid var(--border);
+  border-right: none;
+  box-shadow: -3px 2px 12px rgba(46, 42, 38, 0.05);
+  color: var(--ink-secondary);
+  transition: background-color 150ms ease, color 150ms ease, opacity 180ms ease;
+}
+
+.drawer-edge-handle:hover {
+  background: #ffffff;
+  color: var(--ink);
+}
+
+.edge-label {
+  writing-mode: vertical-rl;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.06em;
 }
 
 .drawer-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 14px 16px 12px;
+  gap: 8px;
+  padding: 13px 14px 12px 16px;
   border-bottom: 1px solid var(--border);
+}
+
+.drawer-title-group {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
 }
 
 .drawer-title {
   margin: 0;
-  font-size: 14px;
+  font-size: 13.5px;
   font-weight: 600;
   letter-spacing: -0.01em;
+  white-space: nowrap;
+}
+
+.effect-stepper {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-subtle);
+}
+
+.stepper-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 50%;
+  color: var(--ink-secondary);
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.stepper-btn:hover {
+  background: #ffffff;
+  color: var(--ink);
+}
+
+.stepper-count {
+  padding: 0 4px;
+  font-size: 11px;
+  color: var(--ink-secondary);
 }
 
 .drawer-close {
@@ -468,15 +639,21 @@ a.bar-btn {
   gap: 4px;
   padding: 8px 14px;
   border-bottom: 1px solid var(--border);
-  background: #fcfbf9;
+  background: #f5f2eb;
+}
+
+.drawer-tabs.four-tabs {
+  grid-template-columns: repeat(4, 1fr);
 }
 
 .drawer-tab {
   height: 30px;
+  padding: 0 6px;
   border-radius: var(--radius-sm);
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 500;
   color: var(--ink-secondary);
+  white-space: nowrap;
   transition: background-color 140ms ease, color 140ms ease;
 }
 
@@ -529,6 +706,63 @@ a.bar-btn {
   font-weight: 600;
   color: var(--ink-secondary);
   letter-spacing: 0.02em;
+}
+
+.section-count {
+  font-size: 11px;
+  color: var(--ink-muted);
+}
+
+/* 2-Column Tactile Effect Selector Grid inside Right Panel */
+.effect-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 7px;
+}
+
+.effect-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-paper);
+  text-align: left;
+  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, transform 120ms ease;
+}
+
+.effect-card:hover {
+  background: #ffffff;
+  border-color: var(--border-strong);
+}
+
+.effect-card:active {
+  transform: scale(0.985);
+}
+
+.effect-card.active {
+  background: var(--ink);
+  border-color: var(--ink);
+  color: #ffffff;
+}
+
+.effect-card-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  line-height: 1.25;
+  color: inherit;
+}
+
+.effect-card-tag {
+  font-size: 10.5px;
+  line-height: 1.2;
+  color: var(--ink-muted);
+}
+
+.effect-card.active .effect-card-tag {
+  color: rgba(255, 255, 255, 0.72);
 }
 
 .section-divider {
@@ -698,6 +932,39 @@ a.bar-btn {
   color: var(--ink-secondary);
 }
 
+.poem-ref-tag {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--accent);
+  letter-spacing: 0.02em;
+}
+
+.summary-actions {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.perf-board {
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  background: var(--bg-paper);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.perf-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--ink-secondary);
+}
+
 .inline-link-btn {
   align-self: flex-start;
   font-size: 12px;
@@ -798,7 +1065,7 @@ a.bar-btn {
 .drawer-footer {
   padding: 12px 16px;
   border-top: 1px solid var(--border);
-  background: #fcfbf9;
+  background: #f5f2eb;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -814,14 +1081,14 @@ a.bar-btn {
   padding: 0 14px;
   border-radius: 8px;
   background: var(--ink);
-  color: #ffffff;
+  color: #faf8f4;
   font-size: 13px;
   font-weight: 500;
   transition: background-color 140ms ease, transform 120ms ease;
 }
 
 .primary-btn:hover {
-  background: #2c2a28;
+  background: #3f3a35;
 }
 
 .primary-btn:active {
@@ -847,33 +1114,40 @@ a.bar-btn {
   background: var(--bg-subtle-hover);
 }
 
-/* Responsive */
-@media (max-width: 960px) {
-  .top-bar.drawer-open {
-    right: 16px;
-  }
-
+/* Responsive: keep side-by-side down to 680px so panel NEVER overlaps on desktop/split panes; only overlay on narrow phones */
+@media (max-width: 900px) {
   .status-chip {
     display: none;
   }
-
-  .mode-strip {
-    max-width: calc(100vw - 170px);
-  }
 }
 
-@media (max-width: 600px) {
+@media (max-width: 679px) {
+  .drawer {
+    position: fixed;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    width: 316px;
+    max-width: 90vw;
+    transform: translateX(100%);
+    transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .drawer.open {
+    width: 316px;
+    transform: translateX(0);
+  }
+
+  .drawer-inner {
+    width: 100%;
+    opacity: 1;
+    pointer-events: auto;
+  }
+
   .top-bar {
-    flex-wrap: wrap;
     top: 10px;
     left: 10px;
     right: 10px;
-  }
-
-  .mode-strip {
-    order: 2;
-    max-width: 100%;
-    width: 100%;
   }
 
   .stage-hint {

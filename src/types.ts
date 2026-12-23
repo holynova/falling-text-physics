@@ -1,11 +1,25 @@
 export type PhysicsEffectId =
+  // 7 Core Rigid-Body Physics Modes
   | 'wall-collapse'
   | 'domino-chain'
   | 'shockwave-blast'
   | 'earthquake'
   | 'hanging-snap'
   | 'gravity-vortex'
-  | 'zero-gravity';
+  | 'zero-gravity'
+  // 10 Zhu Yingchun 《设计诗》 Glyph-Morphing + Physics Modes
+  | 'poetry-dissolve'
+  | 'poetry-ink-bleed'
+  | 'poetry-fracture'
+  | 'poetry-mist-blur'
+  | 'poetry-tremor-ghost'
+  | 'poetry-rain-fade'
+  | 'poetry-press-squash'
+  | 'poetry-power-out'
+  | 'poetry-mirror-melt'
+  | 'poetry-autumn-fade';
+
+export type EffectCategory = 'physics' | 'design-poetry';
 
 export type Granularity = 'char' | 'word' | 'line';
 
@@ -82,6 +96,10 @@ export interface SimStats {
   elapsed: number;
   releasedCount: number;
   totalCount: number;
+  sleepingCount: number;
   activeConstraints: number;
   fps: number;
+  physicsMs: number;
+  renderMs: number;
+  atlasSprites: number;
 }

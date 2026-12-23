@@ -1,24 +1,64 @@
 import Matter from 'matter-js';
-import type { GlyphToken, SimParams, SimStats } from '../types';
+import type { GlyphToken, PhysicsEffectId, SimParams, SimStats } from '../types';
+import { GlyphAtlas, type GlyphSprite, type SlicedShardSpec } from './GlyphAtlas';
 import { layoutTextTokens } from './layoutText';
+import { ParticlePool } from './ParticlePool';
+
+// Reusable zero-GC scratch vector for Matter.Body.applyForce / setVelocity / setPosition
+const _vec = { x: 0, y: 0 };
+const FIXED_STEP_MS = 1000 / 60;
 
 interface GlyphEntity {
   token: GlyphToken;
   body: Matter.Body;
+  color: string;
+  // Pre-baked HiDPI GPU sprite tiers (zero per-frame ctx.filter!)
+  sprite: GlyphSprite | null;
+  blurSoftSprite: GlyphSprite | null;
+  blurHeavySprite: GlyphSprite | null;
+  heavyBoldSprite: GlyphSprite | null;
+  sepiaSprite: GlyphSprite | null;
+  darkSprite: GlyphSprite | null;
+  darkBlurSprite: GlyphSprite | null;
+  // Pre-sliced stroke shards (zero mid-animation GPU->CPU getImageData stalls!)
+  preSlicedShards: SlicedShardSpec[] | null;
+  // Real sampled ink pixel coordinates relative to glyph center
+  inkSamples: Float32Array | null;
+  inkEmitCursor: number;
+
   releaseTime: number;
   released: boolean;
   releasedAt: number;
-  // For hanging-snap dual cords
+  baseMass: number;
+  isShard: boolean;
+  shattered: boolean;
+
+  // Previous physics step pose for silky 120Hz render interpolation
+  prevX: number;
+  prevY: number;
+  prevAngle: number;
+
+  // Hanging-snap dual cords
   leftCord?: Matter.Constraint;
   rightCord?: Matter.Constraint;
   firstCordSnapped?: boolean;
   secondCordSnapTime?: number;
-  // For earthquake pre-release visual tremor
+
+  // Earthquake / tremor visual offset
   shakeOffsetX: number;
   shakeOffsetY: number;
   shakeAngle: number;
-  // For domino row shelf tracking
-  rowShelfIndex?: number;
+
+  // Live per-glyph typographic morphing state (driven by real physics!)
+  opacity: number;       // 0..1 (变浅 / 变深)
+  blur: number;          // 0..1 (清晰 -> 柔焦 -> 深度模糊)
+  boldness: number;      // 0..1 (正常 -> 加粗洇墨)
+  sepia: number;         // 0..1 (墨黑 -> 枯褐)
+  scaleX: number;        // horizontal stretch/squash
+  scaleY: number;        // vertical stretch/squash
+  ghostAmp: number;      // double-vision ghost separation in px
+  dissolve: number;      // 0..1 dissolution progress
+  wetness: number;       // 0..1 water/rain soak level
 }
 
 interface MortarLink {
@@ -30,17 +70,6 @@ interface MortarLink {
   attached: boolean;
 }
 
-interface DustParticle {
-  x: number;
-  y: number;
-  vx: number;
-  vy: number;
-  size: number;
-  alpha: number;
-  life: number;
-  maxLife: number;
-}
-
 interface ShockwaveRing {
   x: number;
   y: number;
@@ -48,6 +77,8 @@ interface ShockwaveRing {
   maxRadius: number;
   alpha: number;
   speed: number;
+  elliptical?: boolean;
+  colorRgb?: string;
 }
 
 interface RowShelf {
@@ -59,24 +90,37 @@ interface RowShelf {
 
 const WALL_THICKNESS = 140;
 const FLOOR_MARGIN = 6;
-const INK_COLOR = '#161514';
-const ACCENT_COLOR = '#C84B31';
+const PAPER_BG = '#F4F1EA';
+const DARK_BG = '#171614';
+const INK_COLOR = '#2E2A26';
+const DARK_INK_COLOR = '#EAE4D9';
+const ACCENT_COLOR = '#B85038';
+
+const CONTINUOUS_MODES = new Set<PhysicsEffectId>([
+  'zero-gravity',
+  'poetry-mist-blur',
+  'poetry-power-out',
+  'poetry-rain-fade',
+]);
 
 export class TextPhysicsWorld {
   private canvas: HTMLCanvasElement;
   private ctx: CanvasRenderingContext2D;
   private engine: Matter.Engine;
   private world: Matter.World;
+  private atlas: GlyphAtlas;
+  private particles: ParticlePool;
 
   private width = 1200;
   private height = 800;
   private dpr = 1;
 
   private params: SimParams;
-  private glyphs: GlyphEntity[] = [];
+  public glyphs: GlyphEntity[] = [];
+  private bodies: Matter.Body[] = [];
+  private bodyMap = new Map<number, GlyphEntity>();
   private mortarLinks: MortarLink[] = [];
   private rowShelves: RowShelf[] = [];
-  private dust: DustParticle[] = [];
   private rings: ShockwaveRing[] = [];
 
   private floorBody: Matter.Body | null = null;
@@ -84,15 +128,23 @@ export class TextPhysicsWorld {
   private rightWall: Matter.Body | null = null;
   private ceilingWall: Matter.Body | null = null;
   private baseFloorY = 800;
+  private mirrorY = 520;
 
-  // Timing & simulation state
+  // Timing, fixed-step accumulator, sleeping & performance telemetry
   private rafId: number | null = null;
   private lastFrameTs = 0;
-  private elapsed = 0;
+  private accumulatorMs = 0;
+  private interpAlpha = 1;
+  public elapsed = 0;
   private paused = false;
   private settledTime = 0;
+  private allAsleep = false;
+  private dirty = true;
   private fpsSamples: number[] = [];
+  private physMsAvg = 0;
+  private renderMsAvg = 0;
   private lastStatsPush = 0;
+  private flashlightMask: HTMLCanvasElement | null = null;
 
   // Effect runtime state
   private epicenter = { x: 600, y: 340 };
@@ -102,9 +154,11 @@ export class TextPhysicsWorld {
   private vortexReleased = false;
   private hangingWindApplied = false;
   private dominoKicked = false;
+  private pressSlamFired = false;
+  private powerOutStarted = false;
 
   // Pointer interaction state
-  private pointer = { x: 0, y: 0, down: false, inside: false };
+  private pointer = { x: 600, y: 400, down: false, inside: false, moved: false };
   private dragConstraint: Matter.Constraint | null = null;
 
   private onStats?: (stats: SimStats) => void;
@@ -115,18 +169,21 @@ export class TextPhysicsWorld {
     onStats?: (stats: SimStats) => void,
   ) {
     this.canvas = canvas;
-    const ctx = canvas.getContext('2d');
+    const ctx = canvas.getContext('2d', { alpha: false });
     if (!ctx) {
       throw new Error('Could not initialize 2D canvas context');
     }
     this.ctx = ctx;
     this.params = { ...initialParams };
     this.onStats = onStats;
+    this.atlas = new GlyphAtlas();
+    this.particles = new ParticlePool();
 
     this.engine = Matter.Engine.create({
-      positionIterations: 10,
-      velocityIterations: 8,
-      constraintIterations: 4,
+      enableSleeping: true,
+      positionIterations: 8,
+      velocityIterations: 6,
+      constraintIterations: 3,
     });
     this.world = this.engine.world;
 
@@ -143,6 +200,9 @@ export class TextPhysicsWorld {
       this.rafId = null;
     }
     this.detachPointerListeners();
+    this.atlas.clear();
+    this.particles.clear();
+    this.bodyMap.clear();
     Matter.World.clear(this.world, false);
     Matter.Engine.clear(this.engine);
   }
@@ -157,21 +217,28 @@ export class TextPhysicsWorld {
     this.width = nextW;
     this.height = nextH;
     this.dpr = nextDpr;
+    this.atlas.setDpr(nextDpr);
 
     this.canvas.width = Math.round(this.width * this.dpr);
     this.canvas.height = Math.round(this.height * this.dpr);
+    this.dirty = true;
 
     if (changed && this.glyphs.length > 0) {
       if (this.elapsed < this.params.delay) {
         this.rebuild();
       } else {
         this.rebuildBoundaries();
-        // Gently keep any fallen bodies inside the new viewport bounds
-        for (const g of this.glyphs) {
+        this.wakeAll();
+        for (let i = 0; i < this.glyphs.length; i++) {
+          const g = this.glyphs[i];
           if (g.body.isStatic) continue;
           const clampedX = Math.max(24, Math.min(this.width - 24, g.body.position.x));
+          const maxFloor =
+            this.params.effect === 'poetry-mirror-melt'
+              ? this.mirrorY - g.token.height * 0.5
+              : this.height - FLOOR_MARGIN - g.token.height * 0.5;
           const clampedY = this.params.hasFloor
-            ? Math.min(this.height - FLOOR_MARGIN - g.token.height * 0.5, g.body.position.y)
+            ? Math.min(maxFloor, g.body.position.y)
             : g.body.position.y;
           if (clampedX !== g.body.position.x || clampedY !== g.body.position.y) {
             Matter.Body.setPosition(g.body, { x: clampedX, y: clampedY });
@@ -181,13 +248,10 @@ export class TextPhysicsWorld {
     }
   }
 
-  /**
-   * Update parameters. Live physics parameters update without interrupting
-   * the current run; structural/layout/effect changes trigger a clean rebuild.
-   */
   public updateParams(next: SimParams, forceRebuild = false): void {
     const prev = this.params;
     this.params = { ...next };
+    this.dirty = true;
 
     const needsRebuild =
       forceRebuild ||
@@ -210,33 +274,43 @@ export class TextPhysicsWorld {
       return;
     }
 
-    // Live boundary updates
     if (prev.hasFloor !== next.hasFloor || prev.hasSideWalls !== next.hasSideWalls) {
       this.rebuildBoundaries();
+      this.wakeAll();
     }
 
-    // Live cohesion updates for active constraints
     if (prev.cohesion !== next.cohesion) {
       if (next.effect === 'wall-collapse' && this.elapsed < next.delay) {
         this.rebuild();
         return;
       }
       const nextStiffness = 0.08 + next.cohesion * 0.34;
-      for (const link of this.mortarLinks) {
-        link.constraint.stiffness = nextStiffness;
+      for (let i = 0; i < this.mortarLinks.length; i++) {
+        this.mortarLinks[i].constraint.stiffness = nextStiffness;
       }
+      this.wakeAll();
     }
 
-    // Live gravity & material property updates
+    if (
+      prev.gravityX !== next.gravityX ||
+      prev.gravityY !== next.gravityY ||
+      prev.restitution !== next.restitution ||
+      prev.friction !== next.friction ||
+      prev.frictionAir !== next.frictionAir
+    ) {
+      this.wakeAll();
+    }
+
     if (next.effect !== 'gravity-vortex') {
       this.engine.gravity.x = next.gravityX;
       this.engine.gravity.y = next.gravityY;
     }
 
-    for (const g of this.glyphs) {
-      g.body.restitution = next.restitution;
-      g.body.friction = next.friction;
-      g.body.frictionAir = next.frictionAir;
+    for (let i = 0; i < this.glyphs.length; i++) {
+      const b = this.glyphs[i].body;
+      b.restitution = next.restitution;
+      b.friction = next.friction;
+      b.frictionAir = next.frictionAir;
     }
   }
 
@@ -247,6 +321,7 @@ export class TextPhysicsWorld {
 
   public setPaused(paused: boolean): void {
     this.paused = paused;
+    this.dirty = true;
     this.pushStats(true);
   }
 
@@ -256,20 +331,33 @@ export class TextPhysicsWorld {
 
   public stepOnce(): void {
     this.paused = true;
-    this.stepSimulation(16.6667);
+    this.dirty = true;
+    this.interpAlpha = 1;
+    this.stepSimulation(FIXED_STEP_MS);
     this.render();
     this.pushStats(true);
   }
 
-  /**
-   * Applies an immediate physical shake / upward jolt to all bodies so users
-   * can test bounce, friction, and settling even after the wall has collapsed.
-   */
+  public wakeAll(): void {
+    this.allAsleep = false;
+    this.settledTime = 0;
+    this.dirty = true;
+    for (let i = 0; i < this.glyphs.length; i++) {
+      const b = this.glyphs[i].body;
+      if (!b.isStatic && b.isSleeping) {
+        Matter.Sleeping.set(b, false);
+      }
+    }
+  }
+
   public nudge(): void {
-    const strength = 0.025 + this.params.impulse * 0.022;
-    for (const g of this.glyphs) {
+    this.wakeAll();
+    const strength = 0.024 + this.params.impulse * 0.022;
+    for (let i = 0; i < this.glyphs.length; i++) {
+      const g = this.glyphs[i];
+      if (g.shattered) continue;
       if (g.body.isStatic) {
-        this.releaseGlyph(g, 0.4);
+        this.releaseGlyph(g, 0.35);
       }
       Matter.Body.applyForce(g.body, g.body.position, {
         x: (Math.random() - 0.5) * strength * g.body.mass,
@@ -280,11 +368,12 @@ export class TextPhysicsWorld {
         g.body.angularVelocity + (Math.random() - 0.5) * 0.16,
       );
     }
-    this.settledTime = 0;
   }
 
   public triggerBlastAt(x: number, y: number, strengthMultiplier = 1): void {
+    this.wakeAll();
     const maxR = Math.hypot(this.width, this.height) * 0.65;
+    const maxRSq = maxR * maxR;
     this.rings.push({
       x,
       y,
@@ -295,17 +384,21 @@ export class TextPhysicsWorld {
     });
 
     const power = (10 + this.params.impulse * 15) * strengthMultiplier;
-    for (const g of this.glyphs) {
+    for (let i = 0; i < this.glyphs.length; i++) {
+      const g = this.glyphs[i];
+      if (g.shattered) continue;
       const dx = g.body.position.x - x;
       const dy = g.body.position.y - y;
-      const dist = Math.hypot(dx, dy);
-      if (dist > maxR) continue;
+      const distSq = dx * dx + dy * dy;
+      if (distSq > maxRSq) continue;
+      const dist = Math.sqrt(distSq);
 
       if (g.body.isStatic) {
         this.releaseGlyph(g, 0);
       }
-      const nx = dist > 1 ? dx / dist : (Math.random() - 0.5);
-      const ny = dist > 1 ? dy / dist : -1;
+      const invD = dist > 1 ? 1 / dist : 0;
+      const nx = dist > 1 ? dx * invD : Math.random() - 0.5;
+      const ny = dist > 1 ? dy * invD : -1;
       const falloff = 1 / (1 + dist / 240);
       const vMag = power * falloff;
 
@@ -315,14 +408,14 @@ export class TextPhysicsWorld {
       });
       Matter.Body.setAngularVelocity(
         g.body,
-        g.body.angularVelocity + (Math.random() - 0.5) * (0.28 * this.params.angularJitter + 0.08) * falloff,
+        g.body.angularVelocity +
+          (Math.random() - 0.5) * (0.28 * this.params.angularJitter + 0.08) * falloff,
       );
     }
 
     if (this.params.showDust) {
-      this.spawnDustBurst(x, y, 16, 4.5);
+      this.particles.spawnDustBurst(x, y, 16, 4.5);
     }
-    this.settledTime = 0;
   }
 
   // ---------------------------------------------------------------------------
@@ -332,54 +425,95 @@ export class TextPhysicsWorld {
   private rebuild(): void {
     this.releasePointerDrag();
     Matter.World.clear(this.world, false);
-    this.glyphs = [];
-    this.mortarLinks = [];
-    this.rowShelves = [];
-    this.dust = [];
-    this.rings = [];
+    this.glyphs.length = 0;
+    this.bodies.length = 0;
+    this.bodyMap.clear();
+    this.mortarLinks.length = 0;
+    this.rowShelves.length = 0;
+    this.particles.clear();
+    this.rings.length = 0;
 
     this.elapsed = 0;
+    this.accumulatorMs = 0;
+    this.interpAlpha = 1;
     this.settledTime = 0;
+    this.allAsleep = false;
+    this.dirty = true;
     this.shockwaveFired = false;
     this.vortexReleased = false;
     this.hangingWindApplied = false;
     this.dominoKicked = false;
+    this.pressSlamFired = false;
+    this.powerOutStarted = false;
     this.vortexPointerOverride = false;
 
     this.engine.gravity.x = this.params.gravityX;
     this.engine.gravity.y = this.params.gravityY;
 
-    this.rebuildBoundaries();
-
     const tokens = layoutTextTokens(this.params, this.width, this.height, this.ctx);
     if (tokens.length === 0) {
+      this.rebuildBoundaries();
       this.pushStats(true);
       return;
     }
 
-    // Compute wall bounding box for normalized spatial scheduling
+    const dense = tokens.length > 140;
+    this.engine.positionIterations = dense ? 6 : 8;
+    this.engine.velocityIterations = dense ? 5 : 6;
+    this.engine.constraintIterations = dense ? 2 : 3;
+
     let minX = Infinity;
     let maxX = -Infinity;
     let minY = Infinity;
     let maxY = -Infinity;
-    for (const t of tokens) {
-      minX = Math.min(minX, t.x - t.width / 2);
-      maxX = Math.max(maxX, t.x + t.width / 2);
-      minY = Math.min(minY, t.y - t.height / 2);
-      maxY = Math.max(maxY, t.y + t.height / 2);
+    for (let i = 0; i < tokens.length; i++) {
+      const t = tokens[i];
+      if (t.x - t.width * 0.5 < minX) minX = t.x - t.width * 0.5;
+      if (t.x + t.width * 0.5 > maxX) maxX = t.x + t.width * 0.5;
+      if (t.y - t.height * 0.5 < minY) minY = t.y - t.height * 0.5;
+      if (t.y + t.height * 0.5 > maxY) maxY = t.y + t.height * 0.5;
     }
     const wallW = Math.max(1, maxX - minX);
     const wallH = Math.max(1, maxY - minY);
-    const wallCenterX = (minX + maxX) / 2;
-    const wallCenterY = (minY + maxY) / 2;
+    const wallCenterX = (minX + maxX) * 0.5;
+    const wallCenterY = (minY + maxY) * 0.5;
 
     this.epicenter = this.computeOriginPoint(minX, maxX, minY, maxY, wallCenterX, wallCenterY);
     this.vortexCenter = { x: wallCenterX, y: Math.min(this.height * 0.48, wallCenterY + 30) };
+    this.mirrorY = Math.min(this.height * 0.7, Math.max(maxY + 56, this.height * 0.58));
 
-    const isHanging = this.params.effect === 'hanging-snap';
+    this.rebuildBoundaries();
+
+    const effect = this.params.effect;
+    const isHanging = effect === 'hanging-snap';
     const scale = this.params.colliderScale;
 
-    for (const token of tokens) {
+    // Pre-bake only the optical sprite tiers needed by the active effect!
+    const needSoftBlur =
+      effect === 'poetry-dissolve' ||
+      effect === 'poetry-mist-blur' ||
+      effect === 'poetry-tremor-ghost' ||
+      effect === 'poetry-rain-fade' ||
+      effect === 'poetry-mirror-melt' ||
+      effect === 'poetry-autumn-fade';
+    const needHeavyBlur =
+      effect === 'poetry-dissolve' ||
+      effect === 'poetry-mist-blur' ||
+      effect === 'poetry-mirror-melt';
+    const needHeavyBold =
+      effect === 'poetry-ink-bleed' ||
+      effect === 'poetry-press-squash' ||
+      effect === 'poetry-tremor-ghost';
+    const needSepia = effect === 'poetry-autumn-fade';
+    const needDark = effect === 'poetry-power-out';
+    const needPreSlice = effect === 'poetry-fracture';
+    const needInkSamples =
+      effect === 'poetry-dissolve' ||
+      effect === 'poetry-rain-fade' ||
+      effect === 'poetry-autumn-fade';
+
+    for (let idx = 0; idx < tokens.length; idx++) {
+      const token = tokens[idx];
       const bw = Math.max(8, token.width * scale);
       const bh = Math.max(8, token.height * scale);
       const chamferR = Math.min(3.5, Math.min(bw, bh) * 0.12);
@@ -391,12 +525,12 @@ export class TextPhysicsWorld {
         frictionStatic: Math.min(1, this.params.friction + 0.18),
         frictionAir: this.params.frictionAir,
         density: 0.0022,
+        sleepThreshold: 45,
         chamfer: { radius: chamferR },
         label: `glyph:${token.id}`,
       });
+      const baseMass = body.mass;
 
-      // Set static AFTER creation so Matter.js records `_original` mass & inertia
-      // and restores authentic finite rigid-body properties when setStatic(false) is called.
       if (!isHanging) {
         Matter.Body.setStatic(body, true);
       }
@@ -414,19 +548,47 @@ export class TextPhysicsWorld {
       const entity: GlyphEntity = {
         token,
         body,
+        color: INK_COLOR,
+        sprite: this.atlas.getSprite(token, INK_COLOR, 'normal'),
+        blurSoftSprite: needSoftBlur ? this.atlas.getSprite(token, INK_COLOR, 'blurSoft') : null,
+        blurHeavySprite: needHeavyBlur ? this.atlas.getSprite(token, INK_COLOR, 'blurHeavy') : null,
+        heavyBoldSprite: needHeavyBold ? this.atlas.getSprite(token, INK_COLOR, 'heavyBold') : null,
+        sepiaSprite: needSepia ? this.atlas.getSprite(token, INK_COLOR, 'sepia') : null,
+        darkSprite: needDark ? this.atlas.getSprite(token, DARK_INK_COLOR, 'normal') : null,
+        darkBlurSprite: needDark ? this.atlas.getSprite(token, DARK_INK_COLOR, 'blurHeavy') : null,
+        preSlicedShards: needPreSlice ? this.atlas.sliceGlyphToShards(token, INK_COLOR, 2, 2) : null,
+        inkSamples: needInkSamples
+          ? this.atlas.sampleGlyphInkPixels(token, effect === 'poetry-dissolve' ? 54 : 24)
+          : null,
+        inkEmitCursor: 0,
         releaseTime,
         released: false,
         releasedAt: -1,
+        baseMass,
+        isShard: false,
+        shattered: false,
+        prevX: token.x,
+        prevY: token.y,
+        prevAngle: 0,
         shakeOffsetX: 0,
         shakeOffsetY: 0,
         shakeAngle: 0,
+        opacity: 1,
+        blur: 0,
+        boldness: 0,
+        sepia: 0,
+        scaleX: 1,
+        scaleY: 1,
+        ghostAmp: 0,
+        dissolve: 0,
+        wetness: 0,
       };
 
       if (isHanging) {
         const attachX = Math.max(4, bw * 0.34);
         const attachY = -bh * 0.42;
         const cordLen = Math.max(16, Math.min(34, this.params.fontSize * 0.45));
-        const stiffness = 0.55 + this.params.cohesion * 0.4;
+        const stiffness = 0.65 + this.params.cohesion * 0.3;
 
         const leftCord = Matter.Constraint.create({
           pointA: { x: token.x - attachX, y: token.y + attachY - cordLen },
@@ -434,7 +596,7 @@ export class TextPhysicsWorld {
           pointB: { x: -attachX, y: attachY },
           length: cordLen,
           stiffness,
-          damping: 0.08,
+          damping: 0.14,
         });
         const rightCord = Matter.Constraint.create({
           pointA: { x: token.x + attachX, y: token.y + attachY - cordLen },
@@ -442,13 +604,14 @@ export class TextPhysicsWorld {
           pointB: { x: attachX, y: attachY },
           length: cordLen,
           stiffness,
-          damping: 0.08,
+          damping: 0.14,
         });
 
         entity.leftCord = leftCord;
         entity.rightCord = rightCord;
         entity.firstCordSnapped = false;
-        entity.secondCordSnapTime = releaseTime + 0.22 + this.params.cohesion * 0.35 + Math.random() * 0.12;
+        entity.secondCordSnapTime =
+          releaseTime + 0.22 + this.params.cohesion * 0.35 + Math.random() * 0.12;
 
         Matter.World.add(this.world, [body, leftCord, rightCord]);
       } else {
@@ -456,18 +619,19 @@ export class TextPhysicsWorld {
       }
 
       this.glyphs.push(entity);
+      this.bodies.push(body);
+      this.bodyMap.set(body.id, entity);
     }
 
-    // Build breakable mortar constraints for Wall Collapse
-    if (this.params.effect === 'wall-collapse' && this.params.cohesion > 0.04) {
-      this.buildMortarLinks();
+    if (effect === 'wall-collapse' && this.params.cohesion > 0.04) {
+      this.buildMortarLinksLinear();
     }
 
-    // Build temporary domino ledges per row for Domino Chain
-    if (this.params.effect === 'domino-chain') {
+    if (effect === 'domino-chain') {
       this.buildDominoShelves();
     }
 
+    this.atlas.commitToGpu();
     this.pushStats(true);
   }
 
@@ -483,45 +647,47 @@ export class TextPhysicsWorld {
     this.rightWall = null;
     this.ceilingWall = null;
 
+    const isMirror = this.params.effect === 'poetry-mirror-melt';
     const wallOpts: Matter.IChamferableBodyDefinition = {
       isStatic: true,
-      restitution: 0.2,
-      friction: 0.78,
+      restitution: isMirror ? 0.55 : 0.2,
+      friction: isMirror ? 0.35 : 0.78,
       label: 'boundary',
     };
 
     const toAdd: Matter.Body[] = [];
 
-    if (this.params.hasFloor) {
-      this.baseFloorY = this.height - FLOOR_MARGIN + WALL_THICKNESS / 2;
+    if (this.params.hasFloor || isMirror) {
+      const surfaceY = isMirror ? this.mirrorY : this.height - FLOOR_MARGIN;
+      this.baseFloorY = surfaceY + WALL_THICKNESS * 0.5;
       this.floorBody = Matter.Bodies.rectangle(
-        this.width / 2,
+        this.width * 0.5,
         this.baseFloorY,
         this.width + WALL_THICKNESS * 4,
         WALL_THICKNESS,
-        { ...wallOpts, label: 'floor' },
+        { ...wallOpts, label: isMirror ? 'mirror-floor' : 'floor' },
       );
       toAdd.push(this.floorBody);
     }
 
     if (this.params.hasSideWalls) {
       this.leftWall = Matter.Bodies.rectangle(
-        -WALL_THICKNESS / 2,
-        this.height / 2,
+        -WALL_THICKNESS * 0.5,
+        this.height * 0.5,
         WALL_THICKNESS,
         this.height * 3,
         wallOpts,
       );
       this.rightWall = Matter.Bodies.rectangle(
-        this.width + WALL_THICKNESS / 2,
-        this.height / 2,
+        this.width + WALL_THICKNESS * 0.5,
+        this.height * 0.5,
         WALL_THICKNESS,
         this.height * 3,
         wallOpts,
       );
       this.ceilingWall = Matter.Bodies.rectangle(
-        this.width / 2,
-        -WALL_THICKNESS / 2 - 40,
+        this.width * 0.5,
+        -WALL_THICKNESS * 0.5 - 40,
         this.width + WALL_THICKNESS * 4,
         WALL_THICKNESS,
         wallOpts,
@@ -571,7 +737,7 @@ export class TextPhysicsWorld {
     const xNorm = (token.x - minX) / wallW;
     const yNorm = (token.y - minY) / wallH;
     const distFromCenter = Math.hypot(token.x - cx, token.y - cy);
-    const maxDist = Math.max(1, Math.hypot(wallW / 2, wallH / 2));
+    const maxDist = Math.max(1, Math.hypot(wallW * 0.5, wallH * 0.5));
     const centerNorm = distFromCenter / maxDist;
 
     let order = 0;
@@ -595,7 +761,6 @@ export class TextPhysicsWorld {
     } else {
       switch (this.params.collapseOrigin) {
         case 'bottom-up': {
-          // Bottom bricks give way first with slight center-weighted sag (like a crumbling masonry wall)
           const archSag = Math.abs(xNorm - 0.5) * 0.24;
           order = (1 - yNorm) * 0.72 + archSag + Math.random() * 0.14;
           break;
@@ -619,58 +784,78 @@ export class TextPhysicsWorld {
     return this.params.delay + clampedOrder * this.params.spread;
   }
 
-  private buildMortarLinks(): void {
+  private buildMortarLinksLinear(): void {
     const maxHoriz = this.params.fontSize * 1.45;
     const maxVert = this.params.fontSize * this.params.lineHeight * 1.35;
+    const maxVertDx = this.params.fontSize * 0.75;
     const stiffness = 0.08 + this.params.cohesion * 0.34;
 
+    const rows = new Map<number, GlyphEntity[]>();
     for (let i = 0; i < this.glyphs.length; i++) {
-      const a = this.glyphs[i];
-      for (let j = i + 1; j < this.glyphs.length; j++) {
-        const b = this.glyphs[j];
-        const sameRow = a.token.row === b.token.row && Math.abs(a.token.col - b.token.col) === 1;
-        const adjRow = Math.abs(a.token.row - b.token.row) === 1;
+      const g = this.glyphs[i];
+      let list = rows.get(g.token.row);
+      if (!list) {
+        list = [];
+        rows.set(g.token.row, list);
+      }
+      list.push(g);
+    }
 
-        const dx = b.token.x - a.token.x;
-        const dy = b.token.y - a.token.y;
-        const dist = Math.hypot(dx, dy);
+    const addLink = (a: GlyphEntity, b: GlyphEntity, dist: number) => {
+      const constraint = Matter.Constraint.create({
+        bodyA: a.body,
+        bodyB: b.body,
+        length: dist,
+        stiffness,
+        damping: 0.12,
+      });
+      this.mortarLinks.push({
+        constraint,
+        a,
+        b,
+        restLength: dist,
+        stressTime: 0,
+        attached: false,
+      });
+    };
 
-        const shouldLink =
-          (sameRow && dist <= maxHoriz) ||
-          (adjRow && Math.abs(dx) <= this.params.fontSize * 0.75 && dist <= maxVert);
-
-        if (!shouldLink) continue;
-
-        const constraint = Matter.Constraint.create({
-          bodyA: a.body,
-          bodyB: b.body,
-          length: dist,
-          stiffness,
-          damping: 0.12,
-        });
-
-        // Defer adding constraint to Matter.World until at least one endpoint is dynamic
-        // (Matter.js divides by inverseMassA + inverseMassB, which is 0 when both are static).
-        this.mortarLinks.push({
-          constraint,
-          a,
-          b,
-          restLength: dist,
-          stressTime: 0,
-          attached: false,
-        });
+    for (const [rowIdx, rowList] of rows.entries()) {
+      for (let c = 0; c < rowList.length - 1; c++) {
+        const a = rowList[c];
+        const b = rowList[c + 1];
+        const dist = Math.hypot(b.token.x - a.token.x, b.token.y - a.token.y);
+        if (dist <= maxHoriz) addLink(a, b, dist);
+      }
+      const nextRow = rows.get(rowIdx + 1);
+      if (!nextRow) continue;
+      let p = 0;
+      for (let i = 0; i < rowList.length; i++) {
+        const a = rowList[i];
+        while (p < nextRow.length && nextRow[p].token.x < a.token.x - maxVertDx) p++;
+        for (let k = p; k < nextRow.length; k++) {
+          const b = nextRow[k];
+          const dx = b.token.x - a.token.x;
+          if (dx > maxVertDx) break;
+          const dist = Math.hypot(dx, b.token.y - a.token.y);
+          if (dist <= maxVert) {
+            addLink(a, b, dist);
+            break;
+          }
+        }
       }
     }
   }
 
   private buildDominoShelves(): void {
-    // Group glyphs by row to create subtle temporary ledges so toppling dominoes
-    // knock each other laterally along the row before tumbling off to the row below.
     const rows = new Map<number, GlyphEntity[]>();
-    for (const g of this.glyphs) {
-      const list = rows.get(g.token.row) ?? [];
+    for (let i = 0; i < this.glyphs.length; i++) {
+      const g = this.glyphs[i];
+      let list = rows.get(g.token.row);
+      if (!list) {
+        list = [];
+        rows.set(g.token.row, list);
+      }
       list.push(g);
-      rows.set(g.token.row, list);
     }
 
     for (const [row, list] of rows.entries()) {
@@ -679,26 +864,24 @@ export class TextPhysicsWorld {
       let maxBottom = -Infinity;
       let maxRelease = 0;
 
-      for (const g of list) {
+      for (let i = 0; i < list.length; i++) {
+        const g = list[i];
         minX = Math.min(minX, g.token.x - g.token.width * 0.5);
         maxX = Math.max(maxX, g.token.x + g.token.width * 0.5);
-        maxBottom = Math.max(maxBottom, g.token.y + (g.token.height * this.params.colliderScale) / 2);
+        maxBottom = Math.max(
+          maxBottom,
+          g.token.y + (g.token.height * this.params.colliderScale) * 0.5,
+        );
         maxRelease = Math.max(maxRelease, g.releaseTime);
       }
 
       const shelfW = Math.max(40, (maxX - minX) * 0.92);
-      const shelfBody = Matter.Bodies.rectangle(
-        (minX + maxX) / 2,
-        maxBottom + 4,
-        shelfW,
-        6,
-        {
-          isStatic: true,
-          friction: Math.min(0.45, this.params.friction),
-          restitution: 0.1,
-          label: `shelf:${row}`,
-        },
-      );
+      const shelfBody = Matter.Bodies.rectangle((minX + maxX) * 0.5, maxBottom + 4, shelfW, 6, {
+        isStatic: true,
+        friction: Math.min(0.45, this.params.friction),
+        restitution: 0.1,
+        label: `shelf:${row}`,
+      });
       Matter.World.add(this.world, shelfBody);
       this.rowShelves.push({
         body: shelfBody,
@@ -706,54 +889,128 @@ export class TextPhysicsWorld {
         dropTime: maxRelease + 0.32,
         dropped: false,
       });
-
-      for (const g of list) {
-        g.rowShelfIndex = this.rowShelves.length - 1;
-      }
     }
   }
 
   // ---------------------------------------------------------------------------
-  // Collision Handling (Domino Momentum Transfer + Fracture + Impact Dust)
+  // O(1) Collision Handler (Impacts drive Squash, Ink Splash, Wet Fade, Ripples!)
   // ---------------------------------------------------------------------------
 
   private setupCollisionHandler(): void {
     Matter.Events.on(this.engine, 'collisionStart', (event) => {
-      for (const pair of event.pairs) {
+      const pairs = event.pairs;
+      const effect = this.params.effect;
+
+      for (let i = 0; i < pairs.length; i++) {
+        const pair = pairs[i];
         const { bodyA, bodyB } = pair;
         const relVx = bodyA.velocity.x - bodyB.velocity.x;
         const relVy = bodyA.velocity.y - bodyB.velocity.y;
-        const impactSpeed = Math.hypot(relVx, relVy);
+        const impactSq = relVx * relVx + relVy * relVy;
+        const contact = pair.collision.supports[0];
 
-        // Impact dust on floor or hard inter-glyph collisions
-        if (this.params.showDust && impactSpeed > 3.6 && this.dust.length < 180) {
-          const contact = pair.collision.supports[0];
-          if (contact) {
-            const count = Math.min(6, Math.floor(impactSpeed / 2.6));
-            this.spawnDustBurst(contact.x, contact.y, count, Math.min(3.2, impactSpeed * 0.25));
+        const entA = this.bodyMap.get(bodyA.id);
+        const entB = this.bodyMap.get(bodyB.id);
+
+        // 《镜水融影》: bounce on mirror surface spawns elliptical water ripple + fades bottom ink
+        if (
+          effect === 'poetry-mirror-melt' &&
+          contact &&
+          impactSq > 2.5 &&
+          (bodyA.label === 'mirror-floor' || bodyB.label === 'mirror-floor')
+        ) {
+          if (this.rings.length < 24) {
+            this.rings.push({
+              x: contact.x,
+              y: this.mirrorY,
+              radius: 6,
+              maxRadius: Math.min(120, 34 + Math.sqrt(impactSq) * 9),
+              alpha: 0.44,
+              speed: 145,
+              elliptical: true,
+              colorRgb: '22, 21, 20',
+            });
+          }
+          const hitGlyph = entA ?? entB;
+          if (hitGlyph) {
+            hitGlyph.wetness = Math.min(1, hitGlyph.wetness + 0.24);
           }
         }
 
-        // Dynamic body striking a still-static glyph triggers physical chain fracture!
-        const aIsGlyph = bodyA.label.startsWith('glyph:');
-        const bIsGlyph = bodyB.label.startsWith('glyph:');
-        if (!aIsGlyph || !bIsGlyph) continue;
+        // 《洇墨加粗》: heavy ink-soaked letters splatter dark ink drops on impact!
+        if (effect === 'poetry-ink-bleed' && contact && impactSq > 14) {
+          const splashCount = Math.min(8, Math.floor(Math.sqrt(impactSq) * 0.7));
+          for (let s = 0; s < splashCount; s++) {
+            const ang = -Math.random() * Math.PI;
+            const spd = 1.2 + Math.random() * 3.4;
+            this.particles.spawnInkGrain(
+              contact.x,
+              contact.y,
+              Math.cos(ang) * spd,
+              Math.sin(ang) * spd - 0.6,
+              2.5 + Math.random() * 2.5,
+              0.85,
+              1.6 + Math.random() * 1.4,
+              1.1,
+              0,
+            );
+          }
+        }
+
+        // 《重压变形》: real impact speed dynamically squashes & boldens the colliding glyph!
+        if (effect === 'poetry-press-squash' && impactSq > 6) {
+          const mag = Math.min(0.45, Math.sqrt(impactSq) * 0.036 * (0.6 + this.params.cohesion * 0.8));
+          for (const ent of [entA, entB]) {
+            if (!ent) continue;
+            ent.scaleY = Math.max(0.48, ent.scaleY - mag);
+            ent.scaleX = Math.min(1.52, ent.scaleX + mag * 1.05);
+            ent.boldness = Math.min(1, ent.boldness + mag * 1.6);
+          }
+        }
+
+        // 《停电明暗》: bright collision flash ring in darkness
+        if (
+          effect === 'poetry-power-out' &&
+          this.powerOutStarted &&
+          contact &&
+          impactSq > 14 &&
+          this.rings.length < 18
+        ) {
+          this.rings.push({
+            x: contact.x,
+            y: contact.y,
+            radius: 4,
+            maxRadius: 38,
+            alpha: 0.48,
+            speed: 155,
+            colorRgb: '243, 241, 235',
+          });
+        }
+
+        if (this.params.showDust && impactSq > 13 && contact) {
+          const impactSpeed = Math.sqrt(impactSq);
+          const count = Math.min(5, Math.floor(impactSpeed / 2.8));
+          this.particles.spawnDustBurst(
+            contact.x,
+            contact.y,
+            count,
+            Math.min(3.2, impactSpeed * 0.25),
+          );
+        }
+
+        if (!entA || !entB) continue;
 
         if (bodyA.isStatic !== bodyB.isStatic) {
-          const staticBody = bodyA.isStatic ? bodyA : bodyB;
+          const target = bodyA.isStatic ? entA : entB;
           const movingBody = bodyA.isStatic ? bodyB : bodyA;
-          const target = this.glyphs.find((g) => g.body === staticBody);
-          if (!target) continue;
+          const thresholdSq = effect === 'domino-chain' ? 0.2 : 6.76;
 
-          const threshold = this.params.effect === 'domino-chain' ? 0.45 : 2.6;
-          if (impactSpeed >= threshold && this.elapsed >= this.params.delay * 0.85) {
+          if (impactSq >= thresholdSq && this.elapsed >= this.params.delay * 0.85) {
             this.releaseGlyph(target, 0.25);
-            const pushX = movingBody.velocity.x * (this.params.effect === 'domino-chain' ? 0.88 : 0.42);
+            const pushScale = effect === 'domino-chain' ? 0.88 : 0.42;
+            const pushX = movingBody.velocity.x * pushScale;
             const pushY = movingBody.velocity.y * 0.38;
-            Matter.Body.setVelocity(target.body, {
-              x: pushX,
-              y: pushY,
-            });
+            Matter.Body.setVelocity(target.body, { x: pushX, y: pushY });
             Matter.Body.setAngularVelocity(
               target.body,
               Math.sign(pushX || 1) * (0.06 + this.params.angularJitter * 0.14),
@@ -765,7 +1022,7 @@ export class TextPhysicsWorld {
   }
 
   // ---------------------------------------------------------------------------
-  // Simulation Loop
+  // Simulation Loop with Smart Idle Skip & Telemetry
   // ---------------------------------------------------------------------------
 
   private startLoop(): void {
@@ -774,18 +1031,58 @@ export class TextPhysicsWorld {
       const rawDt = Math.min(33.333, Math.max(1, now - this.lastFrameTs));
       this.lastFrameTs = now;
 
-      // Track smoothed FPS
       const instFps = 1000 / rawDt;
       this.fpsSamples.push(instFps);
       if (this.fpsSamples.length > 20) this.fpsSamples.shift();
 
-      if (!this.paused) {
-        this.stepSimulation(rawDt);
+      const pointerActive =
+        this.pointer.down ||
+        (this.params.pointerMode === 'repel' && this.pointer.inside) ||
+        ((this.params.effect === 'poetry-power-out' || this.params.effect === 'poetry-mist-blur') &&
+          this.pointer.moved);
+
+      const hasFx = this.particles.hasAny || this.rings.length > 0;
+
+      const isIdle =
+        !this.paused &&
+        this.allAsleep &&
+        !hasFx &&
+        !pointerActive &&
+        !CONTINUOUS_MODES.has(this.params.effect) &&
+        !this.params.autoReplay;
+
+      if (!this.paused && !isIdle) {
+        const tPhys0 = performance.now();
+        // Fixed 60Hz physics accumulator + smooth pose interpolation:
+        // Cuts physics CPU by 50% on 120Hz ProMotion screens while delivering
+        // 120fps tear-free interpolated motion & deterministic delta=1.0 Verlet stability!
+        this.accumulatorMs = Math.min(this.accumulatorMs + rawDt, FIXED_STEP_MS * 2.5);
+        let stepsRun = 0;
+        while (this.accumulatorMs >= FIXED_STEP_MS && stepsRun < 2) {
+          this.stepSimulation(FIXED_STEP_MS);
+          this.accumulatorMs -= FIXED_STEP_MS;
+          stepsRun++;
+        }
+        this.interpAlpha = stepsRun > 0 ? this.accumulatorMs / FIXED_STEP_MS : Math.min(1, this.accumulatorMs / FIXED_STEP_MS);
+        const tPhys = performance.now() - tPhys0;
+        this.physMsAvg = this.physMsAvg * 0.85 + tPhys * 0.15;
+        this.dirty = true;
+      } else if (isIdle) {
+        this.physMsAvg *= 0.8;
+        this.interpAlpha = 1;
       }
 
-      this.render();
+      if (this.dirty || !isIdle) {
+        const tRen0 = performance.now();
+        this.render();
+        const tRen = performance.now() - tRen0;
+        this.renderMsAvg = this.renderMsAvg * 0.85 + tRen * 0.15;
+        this.dirty = false;
+      } else {
+        this.renderMsAvg *= 0.8;
+      }
 
-      if (now - this.lastStatsPush > 90) {
+      if (now - this.lastStatsPush > 180) {
         this.pushStats(false);
         this.lastStatsPush = now;
       }
@@ -797,10 +1094,19 @@ export class TextPhysicsWorld {
 
   private stepSimulation(rawDtMs: number): void {
     const dtMs = rawDtMs * this.params.timeScale;
-    const dtSec = dtMs / 1000;
+    const dtSec = dtMs * 0.001;
     this.elapsed += dtSec;
 
-    // Effect-specific choreography & real forces
+    // Snapshot previous poses for 120Hz render interpolation (zero allocations)
+    const glyphs = this.glyphs;
+    for (let i = 0; i < glyphs.length; i++) {
+      const g = glyphs[i];
+      if (g.shattered) continue;
+      g.prevX = g.body.position.x;
+      g.prevY = g.body.position.y;
+      g.prevAngle = g.body.angle;
+    }
+
     switch (this.params.effect) {
       case 'wall-collapse':
         this.stepWallCollapse(dtSec);
@@ -823,25 +1129,50 @@ export class TextPhysicsWorld {
       case 'zero-gravity':
         this.stepZeroGravity();
         break;
+      // 10 Redesigned Zhu Yingchun 《设计诗》 Glyph-Morphing + Physics Effects
+      case 'poetry-dissolve':
+        this.stepPoetryDissolve(dtSec);
+        break;
+      case 'poetry-ink-bleed':
+        this.stepPoetryInkBleed(dtSec);
+        break;
+      case 'poetry-fracture':
+        this.stepPoetryFracture();
+        break;
+      case 'poetry-mist-blur':
+        this.stepPoetryMistBlur();
+        break;
+      case 'poetry-tremor-ghost':
+        this.stepPoetryTremorGhost();
+        break;
+      case 'poetry-rain-fade':
+        this.stepPoetryRainFade(dtSec);
+        break;
+      case 'poetry-press-squash':
+        this.stepPoetryPressSquash(dtSec);
+        break;
+      case 'poetry-power-out':
+        this.stepPoetryPowerOut();
+        break;
+      case 'poetry-mirror-melt':
+        this.stepPoetryMirrorMelt(dtSec);
+        break;
+      case 'poetry-autumn-fade':
+        this.stepPoetryAutumnFade(dtSec);
+        break;
     }
 
-    // Pointer repel field if active
     if (this.params.pointerMode === 'repel' && this.pointer.inside) {
       this.applyPointerRepelField();
     }
 
-    // Advance Matter.js rigid-body physics using EQUAL sub-steps (<= 16.66ms)
-    // so Verlet delta-ratio correction stays ~1.0 and never spikes.
     const subSteps = Math.max(1, Math.ceil(dtMs / 16.66));
     const subDt = dtMs / subSteps;
     for (let s = 0; s < subSteps; s++) {
       Matter.Engine.update(this.engine, subDt);
     }
 
-    // Update dust & shockwave visual rings
     this.stepVisualEffects(dtSec);
-
-    // Detect settled state for optional auto-replay
     this.checkSettled(dtSec);
   }
 
@@ -856,14 +1187,15 @@ export class TextPhysicsWorld {
     if (g.body.isStatic) {
       Matter.Body.setStatic(g.body, false);
     }
+    if (g.body.isSleeping) {
+      Matter.Sleeping.set(g.body, false);
+    }
 
     if (impulseScale > 0) {
       const imp = this.params.impulse * impulseScale;
-      const vx = (Math.random() - 0.5) * imp * 2.4;
-      const vy = (Math.random() * 0.55) * imp;
       Matter.Body.setVelocity(g.body, {
-        x: g.body.velocity.x + vx,
-        y: g.body.velocity.y + vy,
+        x: g.body.velocity.x + (Math.random() - 0.5) * imp * 2.4,
+        y: g.body.velocity.y + Math.random() * 0.55 * imp,
       });
       Matter.Body.setAngularVelocity(
         g.body,
@@ -872,25 +1204,36 @@ export class TextPhysicsWorld {
     }
 
     if (this.params.showDust) {
-      this.spawnDustBurst(g.body.position.x, g.body.position.y + g.token.height * 0.3, 3, 1.4);
+      this.particles.spawnDustBurst(
+        g.body.position.x,
+        g.body.position.y + g.token.height * 0.3,
+        2,
+        1.3,
+      );
     }
   }
 
+  // ---------------------------------------------------------------------------
+  // 7 Core Physics Effects
+  // ---------------------------------------------------------------------------
+
   private stepWallCollapse(dtSec: number): void {
-    // Release bricks progressively like a failing masonry wall
-    for (const g of this.glyphs) {
+    const glyphs = this.glyphs;
+    const epiX = this.epicenter.x;
+    const imp = this.params.impulse;
+
+    for (let i = 0; i < glyphs.length; i++) {
+      const g = glyphs[i];
       if (!g.released && this.elapsed >= g.releaseTime) {
         this.releaseGlyph(g, 0.72);
-        // Subtle lateral shear away from wall center so the pile fans out naturally like falling masonry
-        const dirFromCenter = Math.sign(g.token.x - this.epicenter.x) || (Math.random() < 0.5 ? -1 : 1);
+        const dirFromCenter = Math.sign(g.token.x - epiX) || (Math.random() < 0.5 ? -1 : 1);
         Matter.Body.setVelocity(g.body, {
-          x: g.body.velocity.x + dirFromCenter * this.params.impulse * (0.55 + Math.random() * 0.9),
+          x: g.body.velocity.x + dirFromCenter * imp * (0.55 + Math.random() * 0.9),
           y: g.body.velocity.y + 0.35 + Math.random() * 0.6,
         });
       }
     }
 
-    // Stress & break mortar constraints organically
     const breakStretchRatio = 1.06 + this.params.cohesion * 0.24;
     const maxHoldTime = 0.08 + this.params.cohesion * 0.5;
 
@@ -905,20 +1248,25 @@ export class TextPhysicsWorld {
       }
 
       link.stressTime += dtSec;
-      const dist = Matter.Vector.magnitude(
-        Matter.Vector.sub(link.a.body.position, link.b.body.position),
-      );
+      const dx = link.a.body.position.x - link.b.body.position.x;
+      const dy = link.a.body.position.y - link.b.body.position.y;
+      const maxDist = link.restLength * breakStretchRatio;
 
-      if (dist > link.restLength * breakStretchRatio || link.stressTime > maxHoldTime) {
+      if (dx * dx + dy * dy > maxDist * maxDist || link.stressTime > maxHoldTime) {
         if (link.attached) {
           Matter.World.remove(this.world, link.constraint);
         }
-        this.mortarLinks.splice(i, 1);
+        const last = this.mortarLinks.length - 1;
+        if (i !== last) this.mortarLinks[i] = this.mortarLinks[last];
+        this.mortarLinks.pop();
 
         if (this.params.showDust) {
-          const mx = (link.a.body.position.x + link.b.body.position.x) / 2;
-          const my = (link.a.body.position.y + link.b.body.position.y) / 2;
-          this.spawnDustBurst(mx, my, 2, 1.2);
+          this.particles.spawnDustBurst(
+            (link.a.body.position.x + link.b.body.position.x) * 0.5,
+            (link.a.body.position.y + link.b.body.position.y) * 0.5,
+            2,
+            1.2,
+          );
         }
       }
     }
@@ -927,31 +1275,31 @@ export class TextPhysicsWorld {
   private stepDominoChain(): void {
     if (this.elapsed < this.params.delay) return;
 
-    // Initial lateral kick to trigger the domino cascade
     if (!this.dominoKicked) {
       this.dominoKicked = true;
       const dir = this.params.collapseOrigin === 'top-down' ? -1 : 1;
-
-      // Kick the first glyph of each row (or top row first) with slight stagger
-      const firstOfTopRow = this.glyphs.reduce<GlyphEntity | null>((best, g) => {
-        if (!best) return g;
-        return g.releaseTime < best.releaseTime ? g : best;
-      }, null);
-
-      if (firstOfTopRow) {
-        this.releaseGlyph(firstOfTopRow, 0);
-        const pushSpeed = 3.2 + this.params.impulse * 4.8;
-        Matter.Body.setVelocity(firstOfTopRow.body, {
-          x: dir * pushSpeed,
+      let first: GlyphEntity | null = null;
+      for (let i = 0; i < this.glyphs.length; i++) {
+        if (!first || this.glyphs[i].releaseTime < first.releaseTime) {
+          first = this.glyphs[i];
+        }
+      }
+      if (first) {
+        this.releaseGlyph(first, 0);
+        Matter.Body.setVelocity(first.body, {
+          x: dir * (3.2 + this.params.impulse * 4.8),
           y: -0.4,
         });
-        Matter.Body.setAngularVelocity(firstOfTopRow.body, dir * (0.12 + this.params.angularJitter * 0.22));
+        Matter.Body.setAngularVelocity(
+          first.body,
+          dir * (0.12 + this.params.angularJitter * 0.22),
+        );
       }
     }
 
-    // Fallback scheduled topple across rows/gaps so spaces never stall the chain
     const pushDir = this.params.collapseOrigin === 'top-down' ? -1 : 1;
-    for (const g of this.glyphs) {
+    for (let i = 0; i < this.glyphs.length; i++) {
+      const g = this.glyphs[i];
       if (!g.released && this.elapsed >= g.releaseTime) {
         const dir =
           this.params.collapseOrigin === 'center-out'
@@ -966,11 +1314,12 @@ export class TextPhysicsWorld {
       }
     }
 
-    // Drop temporary row shelves once their dominoes have toppled so they avalanche onto lower rows
-    for (const shelf of this.rowShelves) {
+    for (let i = 0; i < this.rowShelves.length; i++) {
+      const shelf = this.rowShelves[i];
       if (!shelf.dropped && this.elapsed >= shelf.dropTime) {
         shelf.dropped = true;
         Matter.World.remove(this.world, shelf.body);
+        this.wakeAll();
       }
     }
   }
@@ -989,18 +1338,21 @@ export class TextPhysicsWorld {
         speed: 860,
       });
       if (this.params.showDust) {
-        this.spawnDustBurst(this.epicenter.x, this.epicenter.y, 18, 5.2);
+        this.particles.spawnDustBurst(this.epicenter.x, this.epicenter.y, 18, 5.2);
       }
     }
 
     const power = 8 + this.params.impulse * 15;
-    for (const g of this.glyphs) {
+    const epiX = this.epicenter.x;
+    const epiY = this.epicenter.y;
+    for (let i = 0; i < this.glyphs.length; i++) {
+      const g = this.glyphs[i];
       if (!g.released && this.elapsed >= g.releaseTime) {
         this.releaseGlyph(g, 0);
-        const dx = g.body.position.x - this.epicenter.x;
-        const dy = g.body.position.y - this.epicenter.y;
+        const dx = g.body.position.x - epiX;
+        const dy = g.body.position.y - epiY;
         const dist = Math.hypot(dx, dy);
-        const nx = dist > 1 ? dx / dist : (Math.random() - 0.5);
+        const nx = dist > 1 ? dx / dist : Math.random() - 0.5;
         const ny = dist > 1 ? dy / dist : -1;
         const falloff = 1 / (1 + dist / 280);
         const vMag = power * falloff;
@@ -1024,18 +1376,13 @@ export class TextPhysicsWorld {
     const quakeDuration = Math.max(2.2, this.params.spread + 2.2);
 
     if (quakeTime > quakeDuration) {
-      // Restore floor to neutral rest position smoothly
       if (this.floorBody) {
-        Matter.Body.setPosition(this.floorBody, {
-          x: this.width / 2,
-          y: this.baseFloorY,
-        });
+        Matter.Body.setPosition(this.floorBody, { x: this.width * 0.5, y: this.baseFloorY });
         Matter.Body.setVelocity(this.floorBody, { x: 0, y: 0 });
       }
       return;
     }
 
-    // Envelope: sharp ramp-up then gradual aftershock decay
     const ramp = Math.min(1, quakeTime / 0.28);
     const decay = Math.max(0, 1 - Math.max(0, quakeTime - this.params.spread) / 2.2);
     const envelope = ramp * decay;
@@ -1044,10 +1391,9 @@ export class TextPhysicsWorld {
     const waveY = Math.cos(quakeTime * 46 + 0.4);
     const mag = (0.6 + this.params.impulse * 1.1) * envelope;
 
-    // Physically vibrate the floor so landed text rattles and jumps!
     if (this.floorBody) {
       const targetY = this.baseFloorY + waveY * mag * 5.2;
-      const targetX = this.width / 2 + waveX * mag * 7.5;
+      const targetX = this.width * 0.5 + waveX * mag * 7.5;
       Matter.Body.setVelocity(this.floorBody, {
         x: (targetX - this.floorBody.position.x) * 0.45,
         y: (targetY - this.floorBody.position.y) * 0.45,
@@ -1055,7 +1401,9 @@ export class TextPhysicsWorld {
       Matter.Body.setPosition(this.floorBody, { x: targetX, y: targetY });
     }
 
-    for (const g of this.glyphs) {
+    const spreadDenom = Math.max(0.4, this.params.spread);
+    for (let i = 0; i < this.glyphs.length; i++) {
+      const g = this.glyphs[i];
       if (!g.released) {
         if (this.elapsed >= g.releaseTime) {
           this.releaseGlyph(g, 0.35);
@@ -1064,19 +1412,17 @@ export class TextPhysicsWorld {
             y: -Math.abs(waveY) * mag * 1.4,
           });
         } else {
-          // Visible pre-fracture seismic trembling on the wall
-          const localProximity = Math.max(0.15, 1 - (g.releaseTime - this.elapsed) / Math.max(0.4, this.params.spread));
-          const tremor = mag * 4.5 * localProximity;
+          const prox = Math.max(0.15, 1 - (g.releaseTime - this.elapsed) / spreadDenom);
+          const tremor = mag * 4.5 * prox;
           g.shakeOffsetX = Math.sin(quakeTime * 52 + g.token.id * 1.7) * tremor;
           g.shakeOffsetY = Math.cos(quakeTime * 44 + g.token.id * 2.3) * tremor * 0.55;
-          g.shakeAngle = Math.sin(quakeTime * 37 + g.token.id) * 0.04 * localProximity * mag;
-
-          if (this.params.showDust && Math.random() < 0.03 * mag) {
-            this.spawnDustBurst(g.token.x, g.token.y + g.token.height * 0.4, 1, 0.8);
+          g.shakeAngle = Math.sin(quakeTime * 37 + g.token.id) * 0.04 * prox * mag;
+          if (this.params.showDust && Math.random() < 0.025 * mag) {
+            this.particles.spawnDustBurst(g.token.x, g.token.y + g.token.height * 0.4, 1, 0.8);
           }
         }
       } else {
-        // Apply horizontal seismic shear to already-fallen rubble
+        if (g.body.isSleeping) Matter.Sleeping.set(g.body, false);
         const forceMag = 0.0028 * mag * g.body.mass;
         Matter.Body.applyForce(g.body, g.body.position, {
           x: waveX * forceMag,
@@ -1089,10 +1435,11 @@ export class TextPhysicsWorld {
   private stepHangingSnap(): void {
     if (this.elapsed < this.params.delay) return;
 
-    // Gentle breeze ripple right at t = delay so cords begin to sway before snapping
     if (!this.hangingWindApplied) {
       this.hangingWindApplied = true;
-      for (const g of this.glyphs) {
+      this.wakeAll();
+      for (let i = 0; i < this.glyphs.length; i++) {
+        const g = this.glyphs[i];
         Matter.Body.applyForce(g.body, g.body.position, {
           x: (0.0014 + this.params.impulse * 0.0018) * g.body.mass,
           y: 0,
@@ -1100,10 +1447,11 @@ export class TextPhysicsWorld {
       }
     }
 
-    for (const g of this.glyphs) {
-      // Stage 1: snap ONE corner cord so the letter dangles crookedly and swings!
+    for (let i = 0; i < this.glyphs.length; i++) {
+      const g = this.glyphs[i];
       if (!g.firstCordSnapped && this.elapsed >= g.releaseTime) {
         g.firstCordSnapped = true;
+        if (g.body.isSleeping) Matter.Sleeping.set(g.body, false);
         const snapLeftFirst = (g.token.id + g.token.row) % 2 === 0;
         if (snapLeftFirst && g.leftCord) {
           Matter.World.remove(this.world, g.leftCord);
@@ -1112,17 +1460,12 @@ export class TextPhysicsWorld {
           Matter.World.remove(this.world, g.rightCord);
           g.rightCord = undefined;
         }
-        // Subtle swing impulse on snap
         Matter.Body.setVelocity(g.body, {
           x: g.body.velocity.x + (snapLeftFirst ? 1 : -1) * (0.6 + this.params.impulse * 1.1),
           y: g.body.velocity.y,
         });
-        if (this.params.showDust) {
-          this.spawnDustBurst(g.body.position.x, g.body.position.y - g.token.height * 0.4, 2, 1.1);
-        }
       }
 
-      // Stage 2: snap the second cord so it flies off tangentially and drops!
       if (
         g.firstCordSnapped &&
         !g.released &&
@@ -1131,6 +1474,7 @@ export class TextPhysicsWorld {
       ) {
         g.released = true;
         g.releasedAt = this.elapsed;
+        if (g.body.isSleeping) Matter.Sleeping.set(g.body, false);
         if (g.leftCord) {
           Matter.World.remove(this.world, g.leftCord);
           g.leftCord = undefined;
@@ -1141,10 +1485,16 @@ export class TextPhysicsWorld {
         }
         Matter.Body.setAngularVelocity(
           g.body,
-          g.body.angularVelocity + (Math.random() - 0.5) * (0.08 + this.params.angularJitter * 0.16),
+          g.body.angularVelocity +
+            (Math.random() - 0.5) * (0.08 + this.params.angularJitter * 0.16),
         );
         if (this.params.showDust) {
-          this.spawnDustBurst(g.body.position.x, g.body.position.y - g.token.height * 0.4, 3, 1.5);
+          this.particles.spawnDustBurst(
+            g.body.position.x,
+            g.body.position.y - g.token.height * 0.4,
+            3,
+            1.4,
+          );
         }
       }
     }
@@ -1166,40 +1516,39 @@ export class TextPhysicsWorld {
     }
 
     if (inVortex) {
-      // Suspend downward gravity while the gravitational singularity pulls & swirls glyphs
       this.engine.gravity.x = 0;
       this.engine.gravity.y = 0;
 
       const pullStrength = 0.0022 + this.params.cohesion * 0.0038;
       const swirlStrength = 0.0024 + this.params.impulse * 0.0034;
+      const vx = this.vortexCenter.x;
+      const vy = this.vortexCenter.y;
 
-      for (const g of this.glyphs) {
+      for (let i = 0; i < this.glyphs.length; i++) {
+        const g = this.glyphs[i];
         if (!g.released && this.elapsed >= g.releaseTime) {
           this.releaseGlyph(g, 0.25);
         }
         if (!g.released) continue;
+        if (g.body.isSleeping) Matter.Sleeping.set(g.body, false);
 
-        const dx = this.vortexCenter.x - g.body.position.x;
-        const dy = this.vortexCenter.y - g.body.position.y;
+        const dx = vx - g.body.position.x;
+        const dy = vy - g.body.position.y;
         const dist = Math.max(24, Math.hypot(dx, dy));
-        const rx = dx / dist;
-        const ry = dy / dist;
-        // Perpendicular tangent for swirling orbit
-        const tx = -ry;
-        const ty = rx;
-
-        // Prevent crushing into a 0px singularity by softening pull inside orbit radius
+        const invD = 1 / dist;
+        const rx = dx * invD;
+        const ry = dy * invD;
         const radialScale = dist < 68 ? -0.35 : Math.min(1.6, dist / 140);
+        const m = g.body.mass;
 
         Matter.Body.applyForce(g.body, g.body.position, {
-          x: (rx * pullStrength * radialScale + tx * swirlStrength) * g.body.mass,
-          y: (ry * pullStrength * radialScale + ty * swirlStrength) * g.body.mass,
+          x: (rx * pullStrength * radialScale - ry * swirlStrength) * m,
+          y: (ry * pullStrength * radialScale + rx * swirlStrength) * m,
         });
 
-        // Mild speed cap so orbit remains graceful and readable
-        const speed = Matter.Vector.magnitude(g.body.velocity);
-        if (speed > 18) {
-          const factor = 18 / speed;
+        const spdSq = g.body.velocity.x * g.body.velocity.x + g.body.velocity.y * g.body.velocity.y;
+        if (spdSq > 324) {
+          const factor = 18 / Math.sqrt(spdSq);
           Matter.Body.setVelocity(g.body, {
             x: g.body.velocity.x * factor,
             y: g.body.velocity.y * factor,
@@ -1207,12 +1556,12 @@ export class TextPhysicsWorld {
         }
       }
     } else {
-      // Collapse vortex: slingshot outward and restore real gravity!
       this.engine.gravity.x = this.params.gravityX;
       this.engine.gravity.y = this.params.gravityY;
 
       if (!this.vortexReleased) {
         this.vortexReleased = true;
+        this.wakeAll();
         this.rings.push({
           x: this.vortexCenter.x,
           y: this.vortexCenter.y,
@@ -1221,7 +1570,8 @@ export class TextPhysicsWorld {
           alpha: 0.55,
           speed: 620,
         });
-        for (const g of this.glyphs) {
+        for (let i = 0; i < this.glyphs.length; i++) {
+          const g = this.glyphs[i];
           if (!g.released) this.releaseGlyph(g, 0.4);
           const dx = g.body.position.x - this.vortexCenter.x;
           const dy = g.body.position.y - this.vortexCenter.y;
@@ -1239,7 +1589,8 @@ export class TextPhysicsWorld {
     this.engine.gravity.x = this.params.gravityX;
     this.engine.gravity.y = this.params.gravityY;
 
-    for (const g of this.glyphs) {
+    for (let i = 0; i < this.glyphs.length; i++) {
+      const g = this.glyphs[i];
       if (!g.released && this.elapsed >= g.releaseTime) {
         this.releaseGlyph(g, 0);
         const angle = Math.random() * Math.PI * 2;
@@ -1256,96 +1607,614 @@ export class TextPhysicsWorld {
     }
   }
 
+  // ---------------------------------------------------------------------------
+  // 10 Redesigned Zhu Yingchun 《设计诗》 Glyph-Morphing + Physics Effects
+  // ---------------------------------------------------------------------------
+
+  /** 1. 《墨散溶解》: Dissolve real stroke ink pixels into drifting sand/ink while fading & blurring */
+  private stepPoetryDissolve(dtSec: number): void {
+    if (this.elapsed < this.params.delay) return;
+    const rate = 0.28 + this.params.cohesion * 0.52;
+
+    for (let i = 0; i < this.glyphs.length; i++) {
+      const g = this.glyphs[i];
+      if (!g.released && this.elapsed >= g.releaseTime) {
+        this.releaseGlyph(g, 0.32);
+      }
+      if (!g.released) continue;
+
+      if (g.dissolve < 1) {
+        g.dissolve = Math.min(1, g.dissolve + dtSec * rate);
+        g.opacity = Math.max(0.05, 1 - g.dissolve * 0.95);
+        g.blur = Math.min(1, g.dissolve * 1.15);
+        g.scaleX = 1 + g.dissolve * 0.14;
+        g.scaleY = 1 + g.dissolve * 0.14;
+
+        // Once completely dissolved into dust, disable collision solver on invisible ghost body!
+        if (g.dissolve >= 0.96 && g.body.collisionFilter.mask !== 0) {
+          g.body.collisionFilter.mask = 0;
+          Matter.Sleeping.set(g.body, true);
+        }
+
+        // Emit real ink grains directly from the glyph's sampled stroke pixels!
+        if (g.inkSamples && g.inkSamples.length > 0) {
+          const totalPts = g.inkSamples.length >> 1;
+          const targetEmitted = Math.floor(g.dissolve * totalPts);
+          const cos = Math.cos(g.body.angle);
+          const sin = Math.sin(g.body.angle);
+          const bx = g.body.position.x;
+          const by = g.body.position.y;
+          const bvx = g.body.velocity.x * 0.45;
+          const bvy = g.body.velocity.y * 0.45;
+
+          while (g.inkEmitCursor < targetEmitted) {
+            const idx = g.inkEmitCursor++ * 2;
+            const lx = g.inkSamples[idx];
+            const ly = g.inkSamples[idx + 1];
+            const wx = bx + lx * cos - ly * sin;
+            const wy = by + lx * sin + ly * cos;
+            this.particles.spawnInkGrain(
+              wx,
+              wy,
+              bvx + (Math.random() - 0.35) * (1.2 + this.params.impulse * 1.4),
+              bvy + (Math.random() - 0.5) * 1.1,
+              2.2 + Math.random() * 2.2,
+              0.78,
+              2.2 + Math.random() * 2.0,
+              0.65,
+              0,
+            );
+          }
+        }
+      }
+    }
+  }
+
+  /** 2. 《洇墨加粗》: Soak ink, darken, swell visibly bolder, grow real physical mass, then drop heavily */
+  private stepPoetryInkBleed(dtSec: number): void {
+    if (this.elapsed < this.params.delay) return;
+    const soakRate = 0.45 + this.params.cohesion * 0.95;
+
+    for (let i = 0; i < this.glyphs.length; i++) {
+      const g = this.glyphs[i];
+      // Start soaking & thickening slightly BEFORE detaching (visible ink bleed on paper!)
+      const soakStart = Math.max(this.params.delay, g.releaseTime - 0.55);
+      if (this.elapsed < soakStart) continue;
+
+      if (g.boldness < 1) {
+        g.boldness = Math.min(1, g.boldness + dtSec * soakRate);
+        // Subtle organic expansion as wet Xuan paper absorbs ink
+        const swell = 1 + g.boldness * (0.14 + this.params.cohesion * 0.14);
+        g.scaleX = swell;
+        g.scaleY = swell;
+      }
+
+      if (!g.released && this.elapsed >= g.releaseTime) {
+        this.releaseGlyph(g, 0.3);
+        // Real physical mass increases up to 2.6x as the glyph becomes heavy with ink!
+        Matter.Body.setMass(g.body, g.baseMass * (1.6 + this.params.cohesion * 1.2));
+        Matter.Body.setVelocity(g.body, {
+          x: (Math.random() - 0.5) * 0.8,
+          y: 1.4 + this.params.impulse * 1.8,
+        });
+      }
+    }
+  }
+
+  /** 3. 《拆字碎裂》: Instant zero-stall split using shards pre-sliced at rebuild()! */
+  private stepPoetryFracture(): void {
+    if (this.elapsed < this.params.delay) return;
+
+    const currentLen = this.glyphs.length;
+
+    for (let i = 0; i < currentLen; i++) {
+      const g = this.glyphs[i];
+      if (g.isShard || g.shattered) continue;
+      if (this.elapsed < g.releaseTime) continue;
+
+      g.shattered = true;
+      g.released = true;
+      g.releasedAt = this.elapsed;
+
+      const shards = g.preSlicedShards;
+      if (shards && shards.length >= 2) {
+        Matter.World.remove(this.world, g.body);
+        this.bodyMap.delete(g.body.id);
+
+        const px = g.body.position.x;
+        const py = g.body.position.y;
+        const burst = 1.6 + this.params.impulse * 3.2;
+
+        for (let s = 0; s < shards.length; s++) {
+          const spec = shards[s];
+          const sx = px + spec.offsetX;
+          const sy = py + spec.offsetY;
+          const shardBody = Matter.Bodies.rectangle(sx, sy, spec.width, spec.height, {
+            isStatic: false,
+            restitution: this.params.restitution,
+            friction: this.params.friction,
+            frictionAir: this.params.frictionAir,
+            density: 0.0022,
+            sleepThreshold: 45,
+            chamfer: { radius: 2 },
+            label: `shard:${g.token.id}:${s}`,
+          });
+
+          const dist = Math.max(4, Math.sqrt(spec.offsetX * spec.offsetX + spec.offsetY * spec.offsetY));
+          _vec.x = (spec.offsetX / dist) * burst + (Math.random() - 0.5) * 1.8;
+          _vec.y = (spec.offsetY / dist) * burst - 0.8 + (Math.random() - 0.5) * 1.2;
+          Matter.Body.setVelocity(shardBody, _vec);
+          Matter.Body.setAngularVelocity(
+            shardBody,
+            (Math.random() - 0.5) * (0.14 + this.params.angularJitter * 0.34),
+          );
+
+          const shardEntity: GlyphEntity = {
+            token: { ...g.token, width: spec.width, height: spec.height },
+            body: shardBody,
+            color: INK_COLOR,
+            sprite: spec.sprite,
+            blurSoftSprite: null,
+            blurHeavySprite: null,
+            heavyBoldSprite: null,
+            sepiaSprite: null,
+            darkSprite: null,
+            darkBlurSprite: null,
+            preSlicedShards: null,
+            inkSamples: null,
+            inkEmitCursor: 0,
+            releaseTime: g.releaseTime,
+            released: true,
+            releasedAt: this.elapsed,
+            baseMass: shardBody.mass,
+            isShard: true,
+            shattered: false,
+            prevX: sx,
+            prevY: sy,
+            prevAngle: 0,
+            shakeOffsetX: 0,
+            shakeOffsetY: 0,
+            shakeAngle: 0,
+            opacity: 1,
+            blur: 0,
+            boldness: 0,
+            sepia: 0,
+            scaleX: 1,
+            scaleY: 1,
+            ghostAmp: 0,
+            dissolve: 0,
+            wetness: 0,
+          };
+
+          Matter.World.add(this.world, shardBody);
+          this.glyphs.push(shardEntity);
+          this.bodies.push(shardBody);
+          this.bodyMap.set(shardBody.id, shardEntity);
+        }
+
+        if (this.params.showDust) {
+          this.particles.spawnDustBurst(px, py, 5, 2.4);
+        }
+      } else {
+        g.shattered = false;
+        this.releaseGlyph(g, 0.85);
+      }
+    }
+  }
+
+  /** 4. 《雾化失焦》: Depth-of-field progressive blur & fading; cursor acts as a live focus lens */
+  private stepPoetryMistBlur(): void {
+    if (this.elapsed < this.params.delay) return;
+    const focusX = this.pointer.moved ? this.pointer.x : this.width * 0.5;
+    const focusY = this.pointer.moved ? this.pointer.y : this.height * 0.45;
+    const blurGain = 0.65 + this.params.cohesion * 0.85;
+    const t = this.elapsed - this.params.delay;
+
+    for (let i = 0; i < this.glyphs.length; i++) {
+      const g = this.glyphs[i];
+      if (!g.released && this.elapsed >= g.releaseTime) {
+        this.releaseGlyph(g, 0);
+        const angle = Math.random() * Math.PI * 2;
+        const spd = 0.4 + Math.random() * (0.9 + this.params.impulse * 1.4);
+        Matter.Body.setVelocity(g.body, { x: Math.cos(angle) * spd, y: Math.sin(angle) * spd });
+        Matter.Body.setAngularVelocity(
+          g.body,
+          (Math.random() - 0.5) * (0.02 + this.params.angularJitter * 0.06),
+        );
+      }
+      if (!g.released) continue;
+      if (g.body.isSleeping) Matter.Sleeping.set(g.body, false);
+
+      // Gentle buoyant mist drift (zero-GC scratch vector + fast sqrt)
+      const drift = Math.sin(t * 1.4 + g.token.id * 0.7) * 0.00035 * g.body.mass;
+      _vec.x = drift;
+      _vec.y = -drift * 0.6;
+      Matter.Body.applyForce(g.body, g.body.position, _vec);
+
+      const dx = g.body.position.x - focusX;
+      const dy = g.body.position.y - focusY;
+      const dist = Math.sqrt(dx * dx + dy * dy);
+      const focusNorm = Math.max(0, Math.min(1, (dist - 85) / 280));
+      const targetBlur = Math.min(1, focusNorm * blurGain);
+      g.blur += (targetBlur - g.blur) * 0.14;
+      g.opacity += (Math.max(0.18, 1 - g.blur * 0.72) - g.opacity) * 0.14;
+      const bokehScale = 1 + g.blur * 0.16;
+      g.scaleX = bokehScale;
+      g.scaleY = bokehScale;
+    }
+  }
+
+  /** 5. 《颤抖重影》: Multi-layer trembling ghost echoes + oscillating darkness + seismic drop */
+  private stepPoetryTremorGhost(): void {
+    if (this.elapsed < this.params.delay) return;
+    const quakeTime = this.elapsed - this.params.delay;
+    const quakeDuration = Math.max(2.4, this.params.spread + 2.4);
+
+    if (quakeTime > quakeDuration) {
+      if (this.floorBody) {
+        Matter.Body.setPosition(this.floorBody, { x: this.width * 0.5, y: this.baseFloorY });
+        Matter.Body.setVelocity(this.floorBody, { x: 0, y: 0 });
+      }
+      for (let i = 0; i < this.glyphs.length; i++) {
+        this.glyphs[i].ghostAmp *= 0.9;
+        this.glyphs[i].blur *= 0.9;
+      }
+      return;
+    }
+
+    const ramp = Math.min(1, quakeTime / 0.25);
+    const decay = Math.max(0, 1 - Math.max(0, quakeTime - this.params.spread) / 2.4);
+    const env = ramp * decay;
+    const waveX = Math.sin(quakeTime * 42) + 0.6 * Math.sin(quakeTime * 67 + 1.1);
+    const waveY = Math.cos(quakeTime * 50 + 0.5);
+    const mag = (0.65 + this.params.impulse * 1.1) * env;
+
+    if (this.floorBody) {
+      const targetY = this.baseFloorY + waveY * mag * 4.5;
+      const targetX = this.width * 0.5 + waveX * mag * 7.2;
+      Matter.Body.setVelocity(this.floorBody, {
+        x: (targetX - this.floorBody.position.x) * 0.45,
+        y: (targetY - this.floorBody.position.y) * 0.45,
+      });
+      Matter.Body.setPosition(this.floorBody, { x: targetX, y: targetY });
+    }
+
+    for (let i = 0; i < this.glyphs.length; i++) {
+      const g = this.glyphs[i];
+      // Live double-vision ghost separation & pulsing bold/light ink contrast
+      g.ghostAmp = (3 + this.params.cohesion * 12) * mag;
+      g.blur = Math.min(0.65, mag * 0.45);
+      const pulse = 0.5 + 0.5 * Math.sin(quakeTime * 28 + g.token.id * 1.3);
+      g.boldness = pulse * env * 0.85;
+      g.opacity = 0.55 + 0.45 * pulse;
+
+      if (!g.released) {
+        if (this.elapsed >= g.releaseTime) {
+          this.releaseGlyph(g, 0.35);
+          Matter.Body.setVelocity(g.body, {
+            x: waveX * mag * 3.5,
+            y: -Math.abs(waveY) * mag * 1.2,
+          });
+        } else {
+          g.shakeOffsetX = Math.sin(quakeTime * 58 + g.token.id * 1.7) * mag * 5.2;
+          g.shakeOffsetY = Math.cos(quakeTime * 48 + g.token.id * 2.1) * mag * 2.4;
+          g.shakeAngle = Math.sin(quakeTime * 40 + g.token.id) * 0.05 * mag;
+        }
+      } else {
+        if (g.body.isSleeping) Matter.Sleeping.set(g.body, false);
+        const f = 0.0024 * mag * g.body.mass;
+        Matter.Body.applyForce(g.body, g.body.position, {
+          x: waveX * f,
+          y: -Math.max(0, waveY) * f * 0.35,
+        });
+      }
+    }
+  }
+
+  /** 6. 《淋雨褪色》: Continuous rain washes ink lighter, stretches glyphs vertically, and drips ink */
+  private stepPoetryRainFade(dtSec: number): void {
+    if (this.elapsed < this.params.delay) return;
+    const washRate = 0.14 + this.params.cohesion * 0.28;
+
+    // Ambient falling rain streaks across the stage
+    if (Math.random() < 0.65) {
+      const rx = Math.random() * this.width;
+      const ry = Math.random() * this.height * 0.7;
+      this.particles.spawnTrail(rx, ry, rx - 3, ry + 18, 0.18);
+    }
+
+    for (let i = 0; i < this.glyphs.length; i++) {
+      const g = this.glyphs[i];
+      if (!g.released && this.elapsed >= g.releaseTime) {
+        this.releaseGlyph(g, 0.3);
+      }
+
+      const rainHit = g.released || this.elapsed >= g.releaseTime - 0.65;
+      if (!rainHit) continue;
+
+      g.wetness = Math.min(1, g.wetness + dtSec * washRate);
+      // Ink washes progressively lighter & slightly blurry/vertically stretched as water runs down
+      g.opacity = Math.max(0.08, 1 - g.wetness * 0.88);
+      g.blur = Math.min(0.65, g.wetness * 0.6);
+      g.scaleY = 1 + g.wetness * 0.2;
+      g.scaleX = 1 - g.wetness * 0.08;
+
+      // Drip watery ink droplets from the bottom edge of wet glyphs
+      if (g.wetness < 0.92 && Math.random() < 0.06 + this.params.cohesion * 0.08) {
+        const px = g.body.position.x + (Math.random() - 0.5) * g.token.width * 0.7;
+        const py = g.body.position.y + g.token.height * 0.42;
+        this.particles.spawnInkGrain(
+          px,
+          py,
+          (Math.random() - 0.5) * 0.4,
+          1.4 + Math.random() * 1.8,
+          2.0 + Math.random() * 1.8,
+          Math.max(0.15, g.opacity * 0.8),
+          1.5 + Math.random() * 1.2,
+          1.0,
+          0,
+        );
+      }
+    }
+  }
+
+  /** 7. 《重压变形》: Sudden crushing pressure + hard lateral slam squashing & boldening every glyph */
+  private stepPoetryPressSquash(dtSec: number): void {
+    if (this.elapsed < this.params.delay) return;
+    const t = this.elapsed - this.params.delay;
+
+    if (t < 0.55) {
+      // Top-down oppressive weight pressing down before lateral slam
+      this.engine.gravity.y = this.params.gravityY * (1.5 + this.params.cohesion * 0.8);
+      this.engine.gravity.x = 0;
+      for (let i = 0; i < this.glyphs.length; i++) {
+        const g = this.glyphs[i];
+        if (!g.released && this.elapsed >= g.releaseTime) {
+          this.releaseGlyph(g, 0.35);
+        }
+      }
+    } else if (t < 1.85) {
+      // Violent lateral compression slam against the right wall
+      const env = Math.max(0, 1 - (t - 0.55) / 1.3);
+      this.engine.gravity.x = (1.5 + this.params.impulse * 1.35) * env;
+      this.engine.gravity.y = this.params.gravityY;
+
+      if (!this.pressSlamFired) {
+        this.pressSlamFired = true;
+        this.wakeAll();
+        const surge = 6.5 + this.params.impulse * 8.5;
+        for (let i = 0; i < this.glyphs.length; i++) {
+          const g = this.glyphs[i];
+          if (!g.released) this.releaseGlyph(g, 0);
+          Matter.Body.setVelocity(g.body, {
+            x: g.body.velocity.x + surge * (0.8 + Math.random() * 0.4),
+            y: g.body.velocity.y - 1.0,
+          });
+        }
+      }
+    } else {
+      this.engine.gravity.x = this.params.gravityX;
+      this.engine.gravity.y = this.params.gravityY;
+    }
+
+    // Elastic recovery of squash & stretch (keeps heavy boldness partially imprinted!)
+    const relax = Math.min(1, dtSec * 3.2);
+    for (let i = 0; i < this.glyphs.length; i++) {
+      const g = this.glyphs[i];
+      g.scaleX += (1 - g.scaleX) * relax;
+      g.scaleY += (1 - g.scaleY) * relax;
+      // Keep bold imprint proportional to cohesion while gently easing
+      const minBold = g.released ? this.params.cohesion * 0.38 : 0;
+      g.boldness += (Math.max(minBold, g.boldness * 0.985) - g.boldness) * relax;
+    }
+  }
+
+  /** 8. 《停电明暗》: Blackout + optical darkness/blur outside flashlight beam */
+  private stepPoetryPowerOut(): void {
+    if (this.elapsed < this.params.delay) return;
+    if (!this.powerOutStarted) {
+      this.powerOutStarted = true;
+      this.dirty = true;
+    }
+
+    const fx = this.pointer.moved
+      ? this.pointer.x
+      : this.width * 0.5 + Math.sin(this.elapsed * 0.9) * 140;
+    const fy = this.pointer.moved ? this.pointer.y : Math.min(this.height - 130, this.height * 0.78);
+
+    for (let i = 0; i < this.glyphs.length; i++) {
+      const g = this.glyphs[i];
+      if (!g.released && this.elapsed >= g.releaseTime) {
+        this.releaseGlyph(g, 0.78);
+      }
+      // Characters far from the flashlight become dimmer & blurrier in the dark!
+      const dx = g.body.position.x - fx;
+      const dy = g.body.position.y - fy;
+      const dist = Math.sqrt(dx * dx + dy * dy);
+      const darkFactor = Math.max(0, Math.min(1, (dist - 70) / 210));
+      g.blur = darkFactor * 0.85;
+      g.opacity = 1 - darkFactor * 0.78;
+    }
+  }
+
+  /** 9. 《镜水融影》: Crisp top glyphs fade when soaked on bounce; bottom reflection blurs with water depth */
+  private stepPoetryMirrorMelt(dtSec: number): void {
+    for (let i = 0; i < this.glyphs.length; i++) {
+      const g = this.glyphs[i];
+      if (!g.released && this.elapsed >= g.releaseTime) {
+        this.releaseGlyph(g, 0.55);
+      }
+      if (g.wetness > 0) {
+        // Soaked letters fade lighter & slightly soften
+        g.opacity = Math.max(0.28, 1 - g.wetness * 0.62);
+        g.blur = Math.min(0.42, g.wetness * 0.38);
+        // Subtle seepage while resting right on the water line
+        if (g.body.position.y > this.mirrorY - g.token.height * 0.85) {
+          g.wetness = Math.min(1, g.wetness + dtSec * 0.08);
+        }
+      }
+    }
+  }
+
+  /** 10. 《秋风枯散》: Leaf-flutter wind + sepia aging + edge erosion crumbs + gentle fade */
+  private stepPoetryAutumnFade(dtSec: number): void {
+    if (this.elapsed < this.params.delay) return;
+    const t = this.elapsed - this.params.delay;
+    const gust = 0.65 + 0.55 * Math.sin(t * 2.3) + 0.35 * Math.sin(t * 5.7 + 0.9);
+    const windPower = (0.0014 + this.params.impulse * 0.0018) * gust;
+
+    for (let i = 0; i < this.glyphs.length; i++) {
+      const g = this.glyphs[i];
+      if (!g.released && this.elapsed >= g.releaseTime) {
+        this.releaseGlyph(g, 0.3);
+        Matter.Body.setVelocity(g.body, {
+          x: 1.8 + this.params.impulse * 2.6 + Math.random() * 1.4,
+          y: -0.6 - Math.random() * 1.1,
+        });
+        Matter.Body.setAngularVelocity(
+          g.body,
+          (Math.random() - 0.5) * (0.06 + this.params.angularJitter * 0.14),
+        );
+      }
+      if (!g.released) continue;
+
+      // Progressive autumn aging: black ink -> warm dried sepia -> faded & slightly blurred
+      g.sepia = Math.min(1, g.sepia + dtSec * (0.35 + this.params.cohesion * 0.45));
+      g.opacity = Math.max(0.32, 1 - g.sepia * 0.52);
+      g.blur = Math.min(0.45, g.sepia * 0.36);
+
+      if (!g.body.isSleeping && g.body.position.y < this.height - 90) {
+        const a = g.body.angle;
+        const flutter = Math.sin(t * 4.2 + g.token.id * 0.9);
+        const liftX = Math.sin(2 * a) * 0.0009 * g.body.mass;
+        const liftY =
+          -Math.abs(Math.cos(a)) * Math.max(0, g.body.velocity.y) * 0.00045 * g.body.mass;
+        Matter.Body.applyForce(g.body, g.body.position, {
+          x: windPower * g.body.mass + liftX,
+          y: liftY + flutter * 0.0004 * g.body.mass,
+        });
+
+        // Shed dry sepia leaf crumbs from real stroke positions while drifting!
+        if (g.inkSamples && g.inkSamples.length > 0 && Math.random() < 0.14) {
+          const totalPts = g.inkSamples.length >> 1;
+          const pick = Math.floor(Math.random() * totalPts) * 2;
+          const cos = Math.cos(a);
+          const sin = Math.sin(a);
+          const lx = g.inkSamples[pick];
+          const ly = g.inkSamples[pick + 1];
+          this.particles.spawnInkGrain(
+            g.body.position.x + lx * cos - ly * sin,
+            g.body.position.y + lx * sin + ly * cos,
+            g.body.velocity.x * 0.6 + 0.8 + Math.random() * 1.4,
+            g.body.velocity.y * 0.4 + (Math.random() - 0.5) * 0.8,
+            2.2 + Math.random() * 2.0,
+            0.7,
+            1.6 + Math.random() * 1.4,
+            0.38,
+            1, // warm sepia tone!
+          );
+        }
+      }
+    }
+  }
+
   private applyPointerRepelField(): void {
     const radius = 155;
+    const radiusSq = radius * radius;
     const strength = 0.0085 + this.params.impulse * 0.0055;
-    for (const g of this.glyphs) {
-      const dx = g.body.position.x - this.pointer.x;
-      const dy = g.body.position.y - this.pointer.y;
-      const dist = Math.hypot(dx, dy);
-      if (dist > radius || dist < 1) continue;
+    const px = this.pointer.x;
+    const py = this.pointer.y;
+
+    for (let i = 0; i < this.glyphs.length; i++) {
+      const g = this.glyphs[i];
+      if (g.shattered) continue;
+      const dx = g.body.position.x - px;
+      const dy = g.body.position.y - py;
+      const distSq = dx * dx + dy * dy;
+      if (distSq > radiusSq || distSq < 1) continue;
 
       if (g.body.isStatic && this.elapsed >= this.params.delay * 0.5) {
         this.releaseGlyph(g, 0.1);
       }
       if (g.body.isStatic) continue;
+      if (g.body.isSleeping) Matter.Sleeping.set(g.body, false);
 
+      const dist = Math.sqrt(distSq);
       const falloff = 1 - dist / radius;
-      Matter.Body.applyForce(g.body, g.body.position, {
-        x: (dx / dist) * strength * falloff * g.body.mass,
-        y: (dy / dist) * strength * falloff * g.body.mass,
-      });
-    }
-  }
-
-  private spawnDustBurst(x: number, y: number, count: number, speed: number): void {
-    for (let i = 0; i < count; i++) {
-      if (this.dust.length > 220) break;
-      const angle = Math.random() * Math.PI * 2;
-      const mag = (0.3 + Math.random() * 0.9) * speed;
-      const maxLife = 0.45 + Math.random() * 0.65;
-      this.dust.push({
-        x: x + (Math.random() - 0.5) * 10,
-        y: y + (Math.random() - 0.5) * 6,
-        vx: Math.cos(angle) * mag,
-        vy: Math.sin(angle) * mag - 0.4,
-        size: 1.2 + Math.random() * 2.2,
-        alpha: 0.25 + Math.random() * 0.25,
-        life: 0,
-        maxLife,
-      });
+      const f = (strength * falloff * g.body.mass) / dist;
+      Matter.Body.applyForce(g.body, g.body.position, { x: dx * f, y: dy * f });
     }
   }
 
   private stepVisualEffects(dtSec: number): void {
-    for (let i = this.dust.length - 1; i >= 0; i--) {
-      const p = this.dust[i];
-      p.life += dtSec;
-      if (p.life >= p.maxLife) {
-        this.dust.splice(i, 1);
-        continue;
-      }
-      p.vx *= 0.96;
-      p.vy = p.vy * 0.96 + 0.08 * this.params.gravityY;
-      p.x += p.vx * 60 * dtSec;
-      p.y += p.vy * 60 * dtSec;
-    }
+    const floorSurface =
+      this.params.effect === 'poetry-mirror-melt' ? this.mirrorY : this.height - FLOOR_MARGIN;
+    this.particles.step(
+      dtSec,
+      this.engine.gravity.x,
+      this.engine.gravity.y,
+      floorSurface,
+      this.params.hasFloor || this.params.effect === 'poetry-mirror-melt',
+    );
 
     for (let i = this.rings.length - 1; i >= 0; i--) {
       const r = this.rings[i];
       r.radius += r.speed * dtSec;
-      r.alpha = Math.max(0, 1 - r.radius / r.maxRadius) * 0.65;
+      r.alpha = Math.max(0, 1 - r.radius / r.maxRadius) * (r.elliptical ? 0.42 : 0.65);
       if (r.radius >= r.maxRadius) {
-        this.rings.splice(i, 1);
+        const last = this.rings.length - 1;
+        if (i !== last) this.rings[i] = this.rings[last];
+        this.rings.pop();
       }
     }
   }
 
   private checkSettled(dtSec: number): void {
-    if (this.glyphs.length === 0) return;
-    const allReleased = this.glyphs.every((g) => g.released);
-    if (!allReleased) {
+    const n = this.glyphs.length;
+    if (n === 0) return;
+
+    if (CONTINUOUS_MODES.has(this.params.effect)) {
+      this.allAsleep = false;
       this.settledTime = 0;
       return;
     }
 
-    // Zero gravity intentionally never settles
-    if (this.params.effect === 'zero-gravity' && Math.abs(this.params.gravityY) < 0.05) {
-      this.settledTime = 0;
-      return;
-    }
-
-    let maxSpeed = 0;
+    let allDone = true;
+    let activeCount = 0;
+    let sleeping = 0;
+    let maxSpeedSq = 0;
     let allOutOfBounds = true;
-    for (const g of this.glyphs) {
-      const s = Matter.Vector.magnitude(g.body.velocity) + Math.abs(g.body.angularVelocity) * 12;
-      if (s > maxSpeed) maxSpeed = s;
+
+    for (let i = 0; i < n; i++) {
+      const g = this.glyphs[i];
+      if (g.shattered) continue;
+      activeCount++;
+      if (!g.released) {
+        allDone = false;
+        break;
+      }
+      if (g.body.isSleeping || g.body.isStatic) {
+        sleeping++;
+      } else {
+        const vx = g.body.velocity.x;
+        const vy = g.body.velocity.y;
+        const spdSq = vx * vx + vy * vy + g.body.angularVelocity * g.body.angularVelocity * 144;
+        if (spdSq > maxSpeedSq) maxSpeedSq = spdSq;
+      }
       if (g.body.position.y < this.height + 180) {
         allOutOfBounds = false;
       }
     }
 
-    if (maxSpeed < 0.18 || allOutOfBounds) {
+    if (!allDone || activeCount === 0) {
+      this.allAsleep = false;
+      this.settledTime = 0;
+      return;
+    }
+
+    this.allAsleep = sleeping === activeCount || allOutOfBounds;
+
+    if (this.allAsleep || maxSpeedSq < 0.032) {
       this.settledTime += dtSec;
       if (this.params.autoReplay && this.settledTime > 2.2) {
         this.rebuild();
@@ -1356,196 +2225,474 @@ export class TextPhysicsWorld {
   }
 
   // ---------------------------------------------------------------------------
-  // High-DPI Canvas Rendering
+  // 10x Multi-Variant GPU Sprite-Atlas Renderer
   // ---------------------------------------------------------------------------
 
   private render(): void {
     const ctx = this.ctx;
-    ctx.save();
-    ctx.scale(this.dpr, this.dpr);
+    const dpr = this.dpr;
+    const w = this.width;
+    const h = this.height;
+    const effect = this.params.effect;
+    const isDark = effect === 'poetry-power-out' && this.powerOutStarted;
 
-    // Pure warm-white blank page canvas
-    ctx.fillStyle = '#FAF9F6';
-    ctx.fillRect(0, 0, this.width, this.height);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-    // Subtle vortex singularity field hint while active
-    if (
-      this.params.effect === 'gravity-vortex' &&
-      this.elapsed >= this.params.delay &&
-      !this.vortexReleased
-    ) {
+    // 1. Opaque warm archival paper fill
+    ctx.fillStyle = isDark ? DARK_BG : PAPER_BG;
+    ctx.fillRect(0, 0, w, h);
+
+    // 2. Ambient stage guides
+    if (effect === 'gravity-vortex' && this.elapsed >= this.params.delay && !this.vortexReleased) {
       this.renderVortexField(ctx);
     }
 
-    // Shockwave rings
-    for (const r of this.rings) {
-      ctx.save();
+    if (effect === 'poetry-mirror-melt') {
+      this.renderMirrorSurface(ctx);
+    }
+
+    if (effect === 'poetry-mist-blur' && this.elapsed >= this.params.delay) {
+      this.renderFocusLensRing(ctx);
+    }
+
+    // 3. Shockwave & mirror ripple rings
+    for (let i = 0; i < this.rings.length; i++) {
+      const r = this.rings[i];
+      const rgb = r.colorRgb ?? '200, 75, 49';
       ctx.beginPath();
-      ctx.arc(r.x, r.y, r.radius, 0, Math.PI * 2);
-      ctx.strokeStyle = `rgba(200, 75, 49, ${r.alpha.toFixed(3)})`;
-      ctx.lineWidth = Math.max(1, 2.5 * (1 - r.radius / r.maxRadius));
+      if (r.elliptical) {
+        ctx.ellipse(r.x, r.y, r.radius, r.radius * 0.22, 0, 0, Math.PI * 2);
+      } else {
+        ctx.arc(r.x, r.y, r.radius, 0, Math.PI * 2);
+      }
+      ctx.strokeStyle = `rgba(${rgb}, ${r.alpha.toFixed(3)})`;
+      ctx.lineWidth = Math.max(1, 2.2 * (1 - r.radius / r.maxRadius));
       ctx.stroke();
-      ctx.restore();
     }
 
-    // Hanging cords (delicate architectural threads)
-    if (this.params.effect === 'hanging-snap') {
-      this.renderHangingCords(ctx);
+    // 4. Hanging cords / strained mortar / domino shelves
+    if (effect === 'hanging-snap') {
+      this.renderCords(ctx);
     }
-
-    // Subtle tension stress hairlines right before mortar snaps in Wall Collapse
-    if (this.params.effect === 'wall-collapse' && this.mortarLinks.length > 0 && !this.params.showDebug) {
+    if (effect === 'wall-collapse' && this.mortarLinks.length > 0 && !this.params.showDebug) {
       this.renderStrainedMortar(ctx);
     }
-
-    // Fragile glass ledges under rows during Domino Chain
-    if (this.params.effect === 'domino-chain' && this.rowShelves.length > 0 && !this.params.showDebug) {
+    if (effect === 'domino-chain' && this.rowShelves.length > 0 && !this.params.showDebug) {
       this.renderDominoShelves(ctx);
     }
 
-    // Repel cursor subtle field indicator
+    // 5. Repel cursor field indicator
     if (this.params.pointerMode === 'repel' && this.pointer.inside) {
       ctx.save();
       ctx.beginPath();
       ctx.arc(this.pointer.x, this.pointer.y, 155, 0, Math.PI * 2);
-      ctx.strokeStyle = 'rgba(200, 75, 49, 0.16)';
+      ctx.strokeStyle = isDark ? 'rgba(243, 241, 235, 0.25)' : 'rgba(200, 75, 49, 0.16)';
       ctx.setLineDash([4, 6]);
       ctx.lineWidth = 1;
       ctx.stroke();
       ctx.restore();
     }
 
-    // Dust particles
-    if (this.params.showDust && this.dust.length > 0) {
-      for (const p of this.dust) {
-        const fade = 1 - p.life / p.maxLife;
-        ctx.fillStyle = `rgba(22, 21, 20, ${(p.alpha * fade).toFixed(3)})`;
-        ctx.beginPath();
-        ctx.arc(p.x, p.y, p.size, 0, Math.PI * 2);
-        ctx.fill();
-      }
+    // 6. Zero-GC batched rain streaks, dust, and dissolved ink grains
+    if (this.particles.trailCount > 0) {
+      this.particles.renderTrails(ctx, isDark ? '243, 241, 235' : '92, 88, 82');
+    }
+    if (this.params.showDust && this.particles.dustCount > 0) {
+      this.particles.renderDust(ctx, isDark);
+    }
+    if (this.particles.inkCount > 0) {
+      this.particles.renderInk(ctx, isDark);
     }
 
-    // Render crisp glyphs at their real rigid-body transforms
-    ctx.textAlign = 'left';
-    ctx.textBaseline = 'alphabetic';
-    ctx.fillStyle = INK_COLOR;
-
-    let currentFont = '';
-    for (const g of this.glyphs) {
-      if (g.token.font !== currentFont) {
-        currentFont = g.token.font;
-        ctx.font = currentFont;
-      }
-
-      const x = g.body.position.x + g.shakeOffsetX;
-      const y = g.body.position.y + g.shakeOffsetY;
-      const angle = g.body.angle + g.shakeAngle;
-
-      ctx.save();
-      ctx.translate(x, y);
-      if (angle !== 0) {
-        ctx.rotate(angle);
-      }
-      ctx.fillText(g.token.text, g.token.drawOffsetX, g.token.drawOffsetY);
-      ctx.restore();
+    // 7. Water-depth blurred reflection pass for 《镜水融影》
+    if (effect === 'poetry-mirror-melt') {
+      this.renderMirrorReflectionPass(ctx);
     }
 
-    // Active drag tether line
+    // 8. Main morphing glyph pass (pre-baked GPU blur/bold/sepia sprites, zero ctx.filter!)
+    this.renderGlyphPass(ctx, isDark);
+
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.globalAlpha = 1;
+
+    // 9. Blackout flashlight beam for 《停电明暗》
+    if (isDark) {
+      this.renderBlackoutFlashlight(ctx);
+    }
+
+    // 10. Active drag tether
     if (this.dragConstraint && this.dragConstraint.bodyB) {
       const b = this.dragConstraint.bodyB;
-      const worldPtB = Matter.Vector.add(
-        b.position,
-        Matter.Vector.rotate(this.dragConstraint.pointB, b.angle),
-      );
+      const cos = Math.cos(b.angle);
+      const sin = Math.sin(b.angle);
+      const bx = b.position.x + this.dragConstraint.pointB.x * cos - this.dragConstraint.pointB.y * sin;
+      const by = b.position.y + this.dragConstraint.pointB.x * sin + this.dragConstraint.pointB.y * cos;
       ctx.save();
       ctx.beginPath();
       ctx.moveTo(this.dragConstraint.pointA.x, this.dragConstraint.pointA.y);
-      ctx.lineTo(worldPtB.x, worldPtB.y);
+      ctx.lineTo(bx, by);
       ctx.strokeStyle = ACCENT_COLOR;
       ctx.lineWidth = 1.5;
       ctx.setLineDash([3, 3]);
       ctx.stroke();
       ctx.beginPath();
-      ctx.arc(worldPtB.x, worldPtB.y, 3.5, 0, Math.PI * 2);
+      ctx.arc(bx, by, 3.5, 0, Math.PI * 2);
       ctx.fillStyle = ACCENT_COLOR;
       ctx.fill();
       ctx.restore();
     }
 
-    // Optional physics wireframe / collider / constraint / velocity debugger
+    // 11. Physics debug overlay
     if (this.params.showDebug) {
       this.renderPhysicsDebug(ctx);
     }
+  }
 
+  private blitSprite(ctx: CanvasRenderingContext2D, sprite: GlyphSprite, alpha: number): void {
+    if (alpha <= 0.015) return;
+    const src = this.atlas.getSource(sprite.pageIndex);
+    if (!src) return;
+    ctx.globalAlpha = alpha;
+    ctx.drawImage(
+      src,
+      sprite.sx,
+      sprite.sy,
+      sprite.sw,
+      sprite.sh,
+      sprite.dx,
+      sprite.dy,
+      sprite.dw,
+      sprite.dh,
+    );
+  }
+
+  private renderGlyphPass(ctx: CanvasRenderingContext2D, isDark: boolean): void {
+    const glyphs = this.glyphs;
+    const dpr = this.dpr;
+    const n = glyphs.length;
+    const atlasSupported = this.atlas.isSupported;
+    const alphaT = this.interpAlpha;
+    const invAlphaT = 1 - alphaT;
+
+    let fallbackFont = '';
+    let fallbackColor = '';
+    let lastAlpha = -1;
+
+    const blitFast = (sp: GlyphSprite, a: number) => {
+      if (a <= 0.015) return;
+      const src = this.atlas.getSource(sp.pageIndex);
+      if (!src) return;
+      if (Math.abs(a - lastAlpha) > 0.008) {
+        ctx.globalAlpha = a;
+        lastAlpha = a;
+      }
+      ctx.drawImage(src, sp.sx, sp.sy, sp.sw, sp.sh, sp.dx, sp.dy, sp.dw, sp.dh);
+    };
+
+    for (let i = 0; i < n; i++) {
+      const g = glyphs[i];
+      if (g.shattered || g.opacity <= 0.015) continue;
+
+      const isMoving = !g.body.isStatic && !g.body.isSleeping && alphaT < 0.999;
+      const gx =
+        (isMoving ? g.prevX * invAlphaT + g.body.position.x * alphaT : g.body.position.x) +
+        g.shakeOffsetX;
+      const gy =
+        (isMoving ? g.prevY * invAlphaT + g.body.position.y * alphaT : g.body.position.y) +
+        g.shakeOffsetY;
+      if (gy > this.height + 160 || gy < -200 || gx < -200 || gx > this.width + 200) continue;
+
+      const angle =
+        (isMoving ? g.prevAngle * invAlphaT + g.body.angle * alphaT : g.body.angle) +
+        g.shakeAngle;
+
+      // Fast-path angle === 0 skips both Math.cos & Math.sin!
+      const sx = g.scaleX * dpr;
+      const sy = g.scaleY * dpr;
+      let m11: number;
+      let m12: number;
+      let m21: number;
+      let m22: number;
+      if (angle === 0) {
+        m11 = sx;
+        m12 = 0;
+        m21 = 0;
+        m22 = sy;
+      } else {
+        const cos = Math.cos(angle);
+        const sin = Math.sin(angle);
+        m11 = cos * sx;
+        m12 = sin * sx;
+        m21 = -sin * sy;
+        m22 = cos * sy;
+      }
+
+      // Optional double-vision trembling ghosts (《颤抖重影》)
+      if (atlasSupported && g.ghostAmp > 0.6) {
+        const ghostSp = g.blurSoftSprite ?? g.sprite;
+        if (ghostSp) {
+          const amp = g.ghostAmp;
+          const ghostAlpha = g.opacity * 0.24;
+          ctx.setTransform(m11, m12, m21, m22, (gx - amp) * dpr, (gy - amp * 0.35) * dpr);
+          blitFast(ghostSp, ghostAlpha);
+          ctx.setTransform(m11, m12, m21, m22, (gx + amp) * dpr, (gy + amp * 0.35) * dpr);
+          blitFast(ghostSp, ghostAlpha);
+        }
+      }
+
+      ctx.setTransform(m11, m12, m21, m22, gx * dpr, gy * dpr);
+
+      const baseSp = isDark ? g.darkSprite ?? g.sprite : g.sprite;
+      if (atlasSupported && baseSp) {
+        const op = g.opacity;
+
+        if (isDark) {
+          const b = g.blur;
+          if (b > 0.92 && g.darkBlurSprite) {
+            blitFast(g.darkBlurSprite, op);
+          } else if (b > 0.06 && g.darkBlurSprite) {
+            blitFast(baseSp, op * (1 - b * 0.85));
+            blitFast(g.darkBlurSprite, op * b);
+          } else {
+            blitFast(baseSp, op);
+          }
+          continue;
+        }
+
+        if (g.sepia > 0.06 && g.sepiaSprite) {
+          if (g.sepia > 0.92 && g.blur < 0.08) {
+            blitFast(g.sepiaSprite, op);
+          } else {
+            blitFast(baseSp, op * (1 - g.sepia) * (1 - g.blur * 0.5));
+            blitFast(g.sepiaSprite, op * g.sepia * (1 - g.blur * 0.45));
+            if (g.blur > 0.1 && g.blurSoftSprite) {
+              blitFast(g.blurSoftSprite, op * g.blur * 0.55);
+            }
+          }
+          continue;
+        }
+
+        // Single-blit snapping eliminates 50%+ GPU alpha overdraw when near 0 or 1!
+        const b = g.blur;
+        if (b > 0.92 && g.blurHeavySprite) {
+          blitFast(g.blurHeavySprite, op);
+        } else if (b > 0.06 && (g.blurSoftSprite || g.blurHeavySprite)) {
+          if (b < 0.5) {
+            const t = b * 2;
+            blitFast(baseSp, op * (1 - t));
+            if (g.blurSoftSprite) blitFast(g.blurSoftSprite, op * t);
+          } else {
+            const t = (b - 0.5) * 2;
+            if (g.blurSoftSprite) blitFast(g.blurSoftSprite, op * (1 - t));
+            const target = g.blurHeavySprite ?? g.blurSoftSprite;
+            if (target) blitFast(target, op * t);
+          }
+        } else if (g.boldness > 0.92 && g.heavyBoldSprite) {
+          blitFast(g.heavyBoldSprite, op);
+          continue;
+        } else {
+          blitFast(baseSp, op * (1 - g.boldness * 0.45));
+        }
+
+        if (g.boldness > 0.06 && g.heavyBoldSprite) {
+          blitFast(g.heavyBoldSprite, op * g.boldness);
+        }
+      } else {
+        const color = isDark ? DARK_INK_COLOR : g.color;
+        if (g.token.font !== fallbackFont) {
+          fallbackFont = g.token.font;
+          ctx.font = fallbackFont;
+          ctx.textAlign = 'left';
+          ctx.textBaseline = 'alphabetic';
+        }
+        if (color !== fallbackColor) {
+          fallbackColor = color;
+          ctx.fillStyle = color;
+        }
+        ctx.globalAlpha = g.opacity;
+        lastAlpha = g.opacity;
+        ctx.fillText(g.token.text, g.token.drawOffsetX, g.token.drawOffsetY);
+      }
+    }
+  }
+
+  /**
+   * Renders depth-blurred, elongated water reflection below mirrorY for 《镜水融影》.
+   */
+  private renderMirrorReflectionPass(ctx: CanvasRenderingContext2D): void {
+    const glyphs = this.glyphs;
+    const dpr = this.dpr;
+    const mirrorY2 = this.mirrorY * 2;
+    const atlasSupported = this.atlas.isSupported;
+
+    for (let i = 0; i < glyphs.length; i++) {
+      const g = glyphs[i];
+      if (g.shattered) continue;
+
+      const gx = g.body.position.x;
+      const gy = g.body.position.y;
+      const distAbove = Math.max(0, this.mirrorY - gy);
+      const depthNorm = Math.min(1, distAbove / 260);
+      const reflAlpha = Math.max(0.05, (0.34 - depthNorm * 0.22) * g.opacity);
+      const ry = mirrorY2 - gy;
+
+      const angle = g.body.angle;
+      const cos = Math.cos(angle) * dpr;
+      const sin = Math.sin(angle) * dpr;
+      const stretchY = 1 + depthNorm * 0.16;
+
+      ctx.setTransform(cos, -sin * stretchY, -sin, -cos * stretchY, gx * dpr, ry * dpr);
+
+      if (atlasSupported) {
+        const sp = depthNorm > 0.45 ? g.blurHeavySprite ?? g.blurSoftSprite ?? g.sprite : g.blurSoftSprite ?? g.sprite;
+        if (sp) this.blitSprite(ctx, sp, reflAlpha);
+      }
+    }
+  }
+
+  private renderMirrorSurface(ctx: CanvasRenderingContext2D): void {
+    const y = this.mirrorY;
+    ctx.fillStyle = 'rgba(46, 42, 38, 0.028)';
+    ctx.fillRect(0, y, this.width, this.height - y);
+    ctx.beginPath();
+    ctx.moveTo(40, y);
+    ctx.lineTo(this.width - 40, y);
+    ctx.strokeStyle = 'rgba(46, 42, 38, 0.14)';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+  }
+
+  private renderFocusLensRing(ctx: CanvasRenderingContext2D): void {
+    const fx = this.pointer.moved ? this.pointer.x : this.width * 0.5;
+    const fy = this.pointer.moved ? this.pointer.y : this.height * 0.45;
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(fx, fy, 92, 0, Math.PI * 2);
+    ctx.strokeStyle = 'rgba(22, 21, 20, 0.12)';
+    ctx.setLineDash([3, 5]);
+    ctx.lineWidth = 1;
+    ctx.stroke();
     ctx.restore();
   }
 
-  private renderHangingCords(ctx: CanvasRenderingContext2D): void {
-    ctx.save();
+  private renderBlackoutFlashlight(ctx: CanvasRenderingContext2D): void {
+    const fx = this.pointer.moved
+      ? this.pointer.x
+      : this.width * 0.5 + Math.sin(this.elapsed * 0.9) * 140;
+    const fy = this.pointer.moved ? this.pointer.y : Math.min(this.height - 130, this.height * 0.78);
+    const radius = 235;
+
+    // Pre-bake 512x512 radial mask ONCE (avoids per-frame full-viewport radial shader allocation!)
+    if (!this.flashlightMask && typeof document !== 'undefined') {
+      const size = 512;
+      const mask = document.createElement('canvas');
+      mask.width = size;
+      mask.height = size;
+      const mctx = mask.getContext('2d');
+      if (mctx) {
+        const half = size * 0.5;
+        const grad = mctx.createRadialGradient(half, half, half * 0.15, half, half, half);
+        grad.addColorStop(0, 'rgba(23, 22, 20, 0)');
+        grad.addColorStop(0.62, 'rgba(23, 22, 20, 0.42)');
+        grad.addColorStop(1, 'rgba(23, 22, 20, 0.88)');
+        mctx.fillStyle = grad;
+        mctx.fillRect(0, 0, size, size);
+      }
+      this.flashlightMask = mask;
+    }
+
+    const left = Math.round(fx - radius);
+    const top = Math.round(fy - radius);
+    const diam = radius * 2;
+
+    if (this.flashlightMask) {
+      ctx.drawImage(this.flashlightMask, left, top, diam, diam);
+      ctx.fillStyle = 'rgba(23, 22, 20, 0.88)';
+      if (top > 0) ctx.fillRect(0, 0, this.width, top);
+      if (top + diam < this.height) {
+        ctx.fillRect(0, top + diam, this.width, this.height - (top + diam));
+      }
+      if (left > 0) ctx.fillRect(0, Math.max(0, top), left, diam);
+      if (left + diam < this.width) {
+        ctx.fillRect(left + diam, Math.max(0, top), this.width - (left + diam), diam);
+      }
+    } else {
+      const grad = ctx.createRadialGradient(fx, fy, 36, fx, fy, radius);
+      grad.addColorStop(0, 'rgba(23, 22, 20, 0)');
+      grad.addColorStop(0.62, 'rgba(23, 22, 20, 0.42)');
+      grad.addColorStop(1, 'rgba(23, 22, 20, 0.88)');
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, this.width, this.height);
+    }
+  }
+
+  private renderCords(ctx: CanvasRenderingContext2D): void {
     ctx.strokeStyle = 'rgba(22, 21, 20, 0.22)';
     ctx.fillStyle = 'rgba(22, 21, 20, 0.35)';
     ctx.lineWidth = 1;
 
-    for (const g of this.glyphs) {
+    ctx.beginPath();
+    for (let i = 0; i < this.glyphs.length; i++) {
+      const g = this.glyphs[i];
+      const cos = Math.cos(g.body.angle);
+      const sin = Math.sin(g.body.angle);
+      const pos = g.body.position;
+
       for (const cord of [g.leftCord, g.rightCord]) {
         if (!cord || !cord.bodyB) continue;
         const pA = cord.pointA;
-        const pB = Matter.Vector.add(
-          cord.bodyB.position,
-          Matter.Vector.rotate(cord.pointB, cord.bodyB.angle),
-        );
-        ctx.beginPath();
+        const pBx = pos.x + cord.pointB.x * cos - cord.pointB.y * sin;
+        const pBy = pos.y + cord.pointB.x * sin + cord.pointB.y * cos;
         ctx.moveTo(pA.x, pA.y);
-        ctx.lineTo(pB.x, pB.y);
-        ctx.stroke();
-
-        ctx.beginPath();
-        ctx.arc(pA.x, pA.y, 1.8, 0, Math.PI * 2);
-        ctx.fill();
+        ctx.lineTo(pBx, pBy);
       }
     }
-    ctx.restore();
+    ctx.stroke();
+
+    for (let i = 0; i < this.glyphs.length; i++) {
+      const g = this.glyphs[i];
+      if (g.leftCord) ctx.fillRect(g.leftCord.pointA.x - 1.5, g.leftCord.pointA.y - 1.5, 3, 3);
+      if (g.rightCord) ctx.fillRect(g.rightCord.pointA.x - 1.5, g.rightCord.pointA.y - 1.5, 3, 3);
+    }
   }
 
   private renderStrainedMortar(ctx: CanvasRenderingContext2D): void {
-    ctx.save();
     ctx.lineWidth = 1;
-    for (const link of this.mortarLinks) {
-      if (!link.a.released && !link.b.released) continue;
-      const dist = Matter.Vector.magnitude(
-        Matter.Vector.sub(link.a.body.position, link.b.body.position),
-      );
-      const strain = (dist - link.restLength) / Math.max(1, link.restLength);
-      if (strain < 0.03) continue;
-      const alpha = Math.min(0.45, strain * 2.2);
-      ctx.beginPath();
-      ctx.moveTo(link.a.body.position.x, link.a.body.position.y);
-      ctx.lineTo(link.b.body.position.x, link.b.body.position.y);
-      ctx.strokeStyle = `rgba(200, 75, 49, ${alpha.toFixed(3)})`;
-      ctx.stroke();
+    ctx.strokeStyle = 'rgba(200, 75, 49, 0.28)';
+    ctx.beginPath();
+    for (let i = 0; i < this.mortarLinks.length; i++) {
+      const link = this.mortarLinks[i];
+      if (!link.attached) continue;
+      const ax = link.a.body.position.x;
+      const ay = link.a.body.position.y;
+      const bx = link.b.body.position.x;
+      const by = link.b.body.position.y;
+      const dx = bx - ax;
+      const dy = by - ay;
+      const thresh = link.restLength * 1.03;
+      if (dx * dx + dy * dy < thresh * thresh) continue;
+      ctx.moveTo(ax, ay);
+      ctx.lineTo(bx, by);
     }
-    ctx.restore();
+    ctx.stroke();
   }
 
   private renderDominoShelves(ctx: CanvasRenderingContext2D): void {
-    ctx.save();
     ctx.strokeStyle = 'rgba(22, 21, 20, 0.12)';
     ctx.lineWidth = 1;
-    for (const shelf of this.rowShelves) {
+    ctx.beginPath();
+    for (let i = 0; i < this.rowShelves.length; i++) {
+      const shelf = this.rowShelves[i];
       if (shelf.dropped) continue;
       const { min, max } = shelf.body.bounds;
-      const y = (min.y + max.y) / 2;
-      ctx.beginPath();
+      const y = (min.y + max.y) * 0.5;
       ctx.moveTo(min.x, y);
       ctx.lineTo(max.x, y);
-      ctx.stroke();
     }
-    ctx.restore();
+    ctx.stroke();
   }
 
   private renderVortexField(ctx: CanvasRenderingContext2D): void {
-    ctx.save();
     const { x, y } = this.vortexCenter;
     const t = this.elapsed;
 
@@ -1562,35 +2709,23 @@ export class TextPhysicsWorld {
     ctx.arc(x, y, 4, 0, Math.PI * 2);
     ctx.fillStyle = 'rgba(200, 75, 49, 0.55)';
     ctx.fill();
-    ctx.restore();
   }
 
   private renderPhysicsDebug(ctx: CanvasRenderingContext2D): void {
-    ctx.save();
-
-    // 1. Mortar constraints (greenish-vermilion tension lines)
-    for (const link of this.mortarLinks) {
-      const dist = Matter.Vector.magnitude(
-        Matter.Vector.sub(link.a.body.position, link.b.body.position),
-      );
-      const strain = Math.min(1, Math.max(0, (dist / link.restLength - 1) * 6));
+    if (this.mortarLinks.length > 0) {
       ctx.beginPath();
-      ctx.moveTo(link.a.body.position.x, link.a.body.position.y);
-      ctx.lineTo(link.b.body.position.x, link.b.body.position.y);
-      ctx.strokeStyle = strain > 0.25 ? `rgba(200, 75, 49, ${(0.4 + strain * 0.6).toFixed(2)})` : 'rgba(34, 139, 94, 0.35)';
-      ctx.lineWidth = 1 + strain * 1.4;
+      for (let i = 0; i < this.mortarLinks.length; i++) {
+        const link = this.mortarLinks[i];
+        ctx.moveTo(link.a.body.position.x, link.a.body.position.y);
+        ctx.lineTo(link.b.body.position.x, link.b.body.position.y);
+      }
+      ctx.strokeStyle = 'rgba(34, 139, 94, 0.38)';
+      ctx.lineWidth = 1;
       ctx.stroke();
     }
 
-    // 2. Domino temporary shelves
-    for (const shelf of this.rowShelves) {
-      if (shelf.dropped) continue;
-      this.strokeBodyVertices(ctx, shelf.body, 'rgba(37, 99, 235, 0.45)', 1.2);
-    }
-
-    // 3. Floor boundary line
     if (this.floorBody) {
-      const floorTop = this.floorBody.position.y - WALL_THICKNESS / 2;
+      const floorTop = this.floorBody.position.y - WALL_THICKNESS * 0.5;
       ctx.beginPath();
       ctx.moveTo(0, floorTop);
       ctx.lineTo(this.width, floorTop);
@@ -1599,52 +2734,55 @@ export class TextPhysicsWorld {
       ctx.stroke();
     }
 
-    // 4. Glyph rigid-body collision polygons + velocity vectors
-    for (const g of this.glyphs) {
-      const color = g.body.isStatic
-        ? 'rgba(100, 116, 139, 0.45)'
-        : 'rgba(200, 75, 49, 0.68)';
-      this.strokeBodyVertices(ctx, g.body, color, 1);
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (let i = 0; i < this.glyphs.length; i++) {
+      const g = this.glyphs[i];
+      if (g.shattered) continue;
+      if (!g.body.isStatic && !g.body.isSleeping) continue;
+      this.appendBodyPath(ctx, g.body);
+    }
+    ctx.strokeStyle = 'rgba(100, 116, 139, 0.42)';
+    ctx.stroke();
 
-      // Velocity vector arrow
-      if (!g.body.isStatic) {
-        const vx = g.body.velocity.x * 5;
-        const vy = g.body.velocity.y * 5;
-        if (Math.hypot(vx, vy) > 2) {
-          ctx.beginPath();
-          ctx.moveTo(g.body.position.x, g.body.position.y);
-          ctx.lineTo(g.body.position.x + vx, g.body.position.y + vy);
-          ctx.strokeStyle = 'rgba(37, 99, 235, 0.65)';
-          ctx.lineWidth = 1.2;
-          ctx.stroke();
-        }
+    ctx.beginPath();
+    for (let i = 0; i < this.glyphs.length; i++) {
+      const g = this.glyphs[i];
+      if (g.shattered) continue;
+      if (g.body.isStatic || g.body.isSleeping) continue;
+      this.appendBodyPath(ctx, g.body);
+    }
+    ctx.strokeStyle = 'rgba(200, 75, 49, 0.68)';
+    ctx.stroke();
+
+    ctx.beginPath();
+    for (let i = 0; i < this.glyphs.length; i++) {
+      const g = this.glyphs[i];
+      if (g.shattered || g.body.isStatic || g.body.isSleeping) continue;
+      const vx = g.body.velocity.x * 5;
+      const vy = g.body.velocity.y * 5;
+      if (vx * vx + vy * vy > 4) {
+        ctx.moveTo(g.body.position.x, g.body.position.y);
+        ctx.lineTo(g.body.position.x + vx, g.body.position.y + vy);
       }
     }
-
-    ctx.restore();
+    ctx.strokeStyle = 'rgba(37, 99, 235, 0.65)';
+    ctx.lineWidth = 1.2;
+    ctx.stroke();
   }
 
-  private strokeBodyVertices(
-    ctx: CanvasRenderingContext2D,
-    body: Matter.Body,
-    strokeStyle: string,
-    lineWidth: number,
-  ): void {
+  private appendBodyPath(ctx: CanvasRenderingContext2D, body: Matter.Body): void {
     const verts = body.vertices;
     if (verts.length === 0) return;
-    ctx.beginPath();
     ctx.moveTo(verts[0].x, verts[0].y);
     for (let i = 1; i < verts.length; i++) {
       ctx.lineTo(verts[i].x, verts[i].y);
     }
     ctx.closePath();
-    ctx.strokeStyle = strokeStyle;
-    ctx.lineWidth = lineWidth;
-    ctx.stroke();
   }
 
   // ---------------------------------------------------------------------------
-  // Pointer Interaction (Grab & Throw / Click Shockwave / Vortex Steering)
+  // Pointer Interaction
   // ---------------------------------------------------------------------------
 
   private getCanvasPoint(e: PointerEvent): { x: number; y: number } {
@@ -1658,11 +2796,13 @@ export class TextPhysicsWorld {
   private handlePointerDown = (e: PointerEvent): void => {
     if (e.button !== 0) return;
     const pt = this.getCanvasPoint(e);
-    this.pointer = { x: pt.x, y: pt.y, down: true, inside: true };
+    this.pointer = { x: pt.x, y: pt.y, down: true, inside: true, moved: true };
+    this.dirty = true;
 
     if (this.params.effect === 'gravity-vortex' && !this.vortexReleased) {
       this.vortexPointerOverride = true;
       this.vortexCenter = { x: pt.x, y: pt.y };
+      this.wakeAll();
       return;
     }
 
@@ -1672,22 +2812,25 @@ export class TextPhysicsWorld {
     }
 
     if (this.params.pointerMode === 'drag') {
-      const bodies = this.glyphs.map((g) => g.body);
-      const hits = Matter.Query.point(bodies, pt);
+      const hits = Matter.Query.point(this.bodies, pt);
       if (hits.length > 0) {
         const hitBody = hits[0];
-        const entity = this.glyphs.find((g) => g.body === hitBody);
-        if (entity && hitBody.isStatic) {
+        const entity = this.bodyMap.get(hitBody.id);
+        if (!entity || entity.shattered) return;
+        this.wakeAll();
+
+        if (hitBody.isStatic) {
           this.releaseGlyph(entity, 0);
         }
-        const localPoint = Matter.Vector.rotate(
-          Matter.Vector.sub(pt, hitBody.position),
-          -hitBody.angle,
-        );
+
+        const dx = pt.x - hitBody.position.x;
+        const dy = pt.y - hitBody.position.y;
+        const cos = Math.cos(-hitBody.angle);
+        const sin = Math.sin(-hitBody.angle);
         this.dragConstraint = Matter.Constraint.create({
           pointA: { x: pt.x, y: pt.y },
           bodyB: hitBody,
-          pointB: localPoint,
+          pointB: { x: dx * cos - dy * sin, y: dx * sin + dy * cos },
           stiffness: 0.22,
           damping: 0.1,
           length: 0,
@@ -1695,7 +2838,6 @@ export class TextPhysicsWorld {
         Matter.World.add(this.world, this.dragConstraint);
         this.canvas.setPointerCapture(e.pointerId);
       } else if (this.params.effect === 'shockwave-blast') {
-        // Clicking empty canvas in shockwave mode fires an extra blast!
         this.triggerBlastAt(pt.x, pt.y, 0.85);
       }
     }
@@ -1706,9 +2848,19 @@ export class TextPhysicsWorld {
     this.pointer.x = pt.x;
     this.pointer.y = pt.y;
     this.pointer.inside = true;
+    this.pointer.moved = true;
+
+    if (
+      (this.params.effect === 'poetry-power-out' && this.powerOutStarted) ||
+      this.params.effect === 'poetry-mist-blur'
+    ) {
+      this.dirty = true;
+    }
 
     if (this.dragConstraint) {
-      this.dragConstraint.pointA = { x: pt.x, y: pt.y };
+      this.dragConstraint.pointA.x = pt.x;
+      this.dragConstraint.pointA.y = pt.y;
+      this.dirty = true;
     }
   };
 
@@ -1750,17 +2902,24 @@ export class TextPhysicsWorld {
   }
 
   // ---------------------------------------------------------------------------
-  // Telemetry for Live Debug Bar
+  // Telemetry
   // ---------------------------------------------------------------------------
 
   private pushStats(force: boolean): void {
     if (!this.onStats) return;
-    if (!force && this.glyphs.length === 0) return;
+    const n = this.glyphs.length;
+    if (!force && n === 0) return;
 
+    let activeTotal = 0;
     let releasedCount = 0;
+    let sleepingCount = 0;
     let activeCords = 0;
-    for (const g of this.glyphs) {
+    for (let i = 0; i < n; i++) {
+      const g = this.glyphs[i];
+      if (g.shattered) continue;
+      activeTotal++;
       if (g.released) releasedCount++;
+      if (g.body.isSleeping) sleepingCount++;
       if (g.leftCord) activeCords++;
       if (g.rightCord) activeCords++;
     }
@@ -1773,7 +2932,7 @@ export class TextPhysicsWorld {
     let phase: SimStats['phase'] = 'active';
     if (this.elapsed < this.params.delay) {
       phase = 'waiting';
-    } else if (this.settledTime > 0.6) {
+    } else if (this.allAsleep || this.settledTime > 0.6) {
       phase = 'settled';
     }
 
@@ -1781,9 +2940,13 @@ export class TextPhysicsWorld {
       phase,
       elapsed: this.elapsed,
       releasedCount,
-      totalCount: this.glyphs.length,
+      totalCount: activeTotal,
+      sleepingCount,
       activeConstraints: this.mortarLinks.length + activeCords,
       fps: avgFps,
+      physicsMs: Number(this.physMsAvg.toFixed(2)),
+      renderMs: Number(this.renderMsAvg.toFixed(2)),
+      atlasSprites: this.atlas.spriteCount,
     });
   }
 }

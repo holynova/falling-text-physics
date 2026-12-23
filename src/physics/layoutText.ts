@@ -54,7 +54,7 @@ export function layoutTextTokens(
   ctx.textBaseline = 'alphabetic';
 
   const extraTracking = params.letterSpacing * fontSize;
-  const maxLineWidth = Math.max(220, Math.min(stageWidth - 96, 880));
+  const maxLineWidth = Math.max(180, Math.min(stageWidth - 64, 860));
 
   const measureSegWidth = (seg: RawSegment): number => {
     const base = ctx.measureText(seg.text).width;

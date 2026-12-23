@@ -1,8 +1,8 @@
 {
   "name": "falling-text-physics",
   "private": true,
-  "version": "1.0.0",
-  "description": "Real 2D rigid-body text physics playground powered by Matter.js with 7 collapse effects, custom typography, and live parameter tuning.",
+  "version": "2.0.0",
+  "description": "Real 2D rigid-body text physics playground powered by Matter.js with 17 modes (7 core physics + 10 Zhu Yingchun Design Poetry inspirations), sprite-atlas 10x renderer, custom typography, and live parameter tuning.",
   "type": "module",
   "scripts": {
     "dev": "vite",

@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import QRCode from 'qrcode';
 import { Check, Copy, Download, Share2, X } from 'lucide-react';
+import { UI_COPY, type Locale } from '../i18n';
 import type { SimParams } from '../types';
 
 export const DEMO_URL = 'https://tools.xiaosang.cc/falling-text-physics/';
@@ -8,6 +9,7 @@ export const REPO_URL = 'https://github.com/holynova/falling-text-physics';
 
 interface ShareCardModalProps {
   open: boolean;
+  locale: Locale;
   onClose: () => void;
   sourceCanvas: HTMLCanvasElement | null;
   effectName: string;
@@ -16,6 +18,7 @@ interface ShareCardModalProps {
 
 export const ShareCardModal: React.FC<ShareCardModalProps> = ({
   open,
+  locale,
   onClose,
   sourceCanvas,
   effectName,
@@ -24,6 +27,8 @@ export const ShareCardModal: React.FC<ShareCardModalProps> = ({
   const [dataUrl, setDataUrl] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const copy = UI_COPY[locale];
 
   useEffect(() => {
     if (!open) return;
@@ -40,24 +45,21 @@ export const ShareCardModal: React.FC<ShareCardModalProps> = ({
         out.width = cardW;
         out.height = cardH;
         const ctx = out.getContext('2d');
-        if (!ctx) throw new Error('无法初始化画布');
+        if (!ctx) throw new Error(copy.shareCanvasErr);
 
-        // Outer warm-paper sheet
-        ctx.fillStyle = '#F3F1EC';
+        ctx.fillStyle = '#EAE4D9';
         ctx.fillRect(0, 0, cardW, cardH);
 
-        // Inner card frame
         const pad = 44;
         const innerW = cardW - pad * 2;
         const innerH = cardH - pad * 2;
-        ctx.fillStyle = '#FFFFFF';
+        ctx.fillStyle = '#FAF8F4';
         roundRect(ctx, pad, pad, innerW, innerH, 24);
         ctx.fill();
         ctx.strokeStyle = 'rgba(22, 21, 20, 0.09)';
         ctx.lineWidth = 2;
         ctx.stroke();
 
-        // Snapshot viewport area
         const snapX = pad + 32;
         const snapY = pad + 32;
         const snapW = innerW - 64;
@@ -66,7 +68,7 @@ export const ShareCardModal: React.FC<ShareCardModalProps> = ({
         ctx.save();
         roundRect(ctx, snapX, snapY, snapW, snapH, 16);
         ctx.clip();
-        ctx.fillStyle = '#FAF9F6';
+        ctx.fillStyle = '#F4F1EA';
         ctx.fillRect(snapX, snapY, snapW, snapH);
 
         if (sourceCanvas && sourceCanvas.width > 0 && sourceCanvas.height > 0) {
@@ -90,17 +92,14 @@ export const ShareCardModal: React.FC<ShareCardModalProps> = ({
         }
         ctx.restore();
 
-        // Subtle frame border around snapshot
         ctx.strokeStyle = 'rgba(22, 21, 20, 0.08)';
         ctx.lineWidth = 2;
         roundRect(ctx, snapX, snapY, snapW, snapH, 16);
         ctx.stroke();
 
-        // Footer metadata section
         const metaTop = snapY + snapH + 46;
 
-        // Brand mark blocks
-        ctx.fillStyle = '#161514';
+        ctx.fillStyle = '#2E2A26';
         roundRect(ctx, snapX, metaTop, 18, 15, 3);
         ctx.fill();
         roundRect(ctx, snapX + 22, metaTop, 20, 15, 3);
@@ -108,20 +107,22 @@ export const ShareCardModal: React.FC<ShareCardModalProps> = ({
         ctx.save();
         ctx.translate(snapX + 12, metaTop + 28);
         ctx.rotate(-0.24);
-        ctx.fillStyle = '#C84B31';
+        ctx.fillStyle = '#B85038';
         roundRect(ctx, -10, -7, 20, 15, 3);
         ctx.fill();
         ctx.restore();
 
-        // Title & subtitle
-        ctx.fillStyle = '#161514';
-        ctx.font = '700 40px "Noto Serif SC", "Songti SC", Georgia, serif';
-        ctx.fillText('落字 · 真实物理文字实验室', snapX + 60, metaTop + 28);
+        ctx.fillStyle = '#2E2A26';
+        ctx.font =
+          locale === 'en'
+            ? '700 34px "Newsreader", Georgia, serif'
+            : '700 40px "Noto Serif SC", "Songti SC", Georgia, serif';
+        ctx.fillText(copy.shareCardTitle, snapX + 60, metaTop + 28);
 
         ctx.fillStyle = '#5C5852';
         ctx.font = '500 22px "Noto Sans SC", -apple-system, sans-serif';
         ctx.fillText(
-          `当前模式：${effectName}  ·  重力 ${params.gravityY.toFixed(2)}G  ·  弹性 ${params.restitution.toFixed(2)}`,
+          copy.shareCardMeta(effectName, params.gravityY.toFixed(2), params.restitution.toFixed(2)),
           snapX,
           metaTop + 86,
         );
@@ -130,7 +131,6 @@ export const ShareCardModal: React.FC<ShareCardModalProps> = ({
         ctx.font = '400 20px "JetBrains Mono", ui-monospace, monospace';
         ctx.fillText(`v${__APP_VERSION__}  ·  tools.xiaosang.cc/falling-text-physics`, snapX, metaTop + 132);
 
-        // Divider rule
         ctx.strokeStyle = 'rgba(22, 21, 20, 0.08)';
         ctx.lineWidth = 2;
         ctx.beginPath();
@@ -139,10 +139,9 @@ export const ShareCardModal: React.FC<ShareCardModalProps> = ({
         ctx.stroke();
 
         ctx.fillStyle = '#5C5852';
-        ctx.font = '400 21px "Noto Sans SC", -apple-system, sans-serif';
-        ctx.fillText('扫码在浏览器体验真实刚体落字与实时调参', snapX, metaTop + 212);
+        ctx.font = '400 20px "Noto Sans SC", -apple-system, sans-serif';
+        ctx.fillText(copy.shareCardCta, snapX, metaTop + 212);
 
-        // Offline scannable QR code
         const qrSize = 180;
         const qrCanvas = document.createElement('canvas');
         await QRCode.toCanvas(qrCanvas, DEMO_URL, {
@@ -167,7 +166,7 @@ export const ShareCardModal: React.FC<ShareCardModalProps> = ({
         }
       } catch (err) {
         if (!cancelled) {
-          setError(err instanceof Error ? err.message : '生成分享卡片失败');
+          setError(err instanceof Error ? err.message : copy.shareFail);
         }
       }
     };
@@ -176,7 +175,7 @@ export const ShareCardModal: React.FC<ShareCardModalProps> = ({
     return () => {
       cancelled = true;
     };
-  }, [open, sourceCanvas, effectName, params]);
+  }, [open, locale, sourceCanvas, effectName, params, copy]);
 
   useEffect(() => {
     if (!open) return;
@@ -215,8 +214,8 @@ export const ShareCardModal: React.FC<ShareCardModalProps> = ({
     }
     try {
       await navigator.share({
-        title: '落字 · 真实物理文字实验室',
-        text: `正在体验「${effectName}」真实刚体物理落字效果`,
+        title: copy.shareCardTitle,
+        text: effectName,
         url: DEMO_URL,
       });
     } catch {
@@ -229,17 +228,17 @@ export const ShareCardModal: React.FC<ShareCardModalProps> = ({
       className="modal-backdrop"
       role="dialog"
       aria-modal="true"
-      aria-label="生成分享卡片"
+      aria-label={copy.shareModalAria}
       onClick={onClose}
     >
       <div className="share-modal" onClick={(e) => e.stopPropagation()}>
         <div className="share-modal-head">
-          <h3>分享当前画面卡片</h3>
+          <h3>{copy.shareModalTitle}</h3>
           <button
             type="button"
             className="drawer-close"
             onClick={onClose}
-            aria-label="关闭分享弹窗"
+            aria-label={copy.shareModalClose}
           >
             <X size={16} />
           </button>
@@ -249,9 +248,9 @@ export const ShareCardModal: React.FC<ShareCardModalProps> = ({
           {error ? (
             <p className="share-error">{error}</p>
           ) : dataUrl ? (
-            <img src={dataUrl} alt="落字物理画面分享卡片预览" className="share-preview-img" />
+            <img src={dataUrl} alt={copy.shareImgAlt} className="share-preview-img" />
           ) : (
-            <p className="share-loading">正在渲染高分辨率卡片与离线二维码...</p>
+            <p className="share-loading">{copy.shareLoading}</p>
           )}
         </div>
 
@@ -263,16 +262,16 @@ export const ShareCardModal: React.FC<ShareCardModalProps> = ({
             disabled={!dataUrl}
           >
             <Download size={14} />
-            下载 PNG 卡片
+            {copy.shareDownload}
           </button>
           <button type="button" className="secondary-btn" onClick={handleCopyLink}>
             {copied ? <Check size={14} /> : <Copy size={14} />}
-            {copied ? '已复制链接' : '复制链接'}
+            {copied ? copy.shareCopied : copy.shareCopyLink}
           </button>
           {'share' in navigator && (
             <button type="button" className="secondary-btn" onClick={handleNativeShare}>
               <Share2 size={14} />
-              系统分享
+              {copy.shareNative}
             </button>
           )}
         </div>

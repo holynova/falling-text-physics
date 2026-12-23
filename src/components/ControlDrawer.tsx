@@ -1,58 +1,96 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   Check,
+  ChevronLeft,
+  ChevronRight,
   Copy,
+  PanelRightClose,
   RotateCcw,
   SkipForward,
   Sparkles,
-  X,
   Zap,
 } from 'lucide-react';
+import { ORIGIN_LABELS, UI_COPY, getCohesionLabel, type Locale } from '../i18n';
 import {
   DEFAULT_PARAMS,
   EFFECT_LIST,
   PHYSICS_PROFILES,
   TEXT_PRESETS,
 } from '../presets';
-import type { CollapseOrigin, FontStyle, Granularity, PointerMode, SimParams } from '../types';
+import type {
+  CollapseOrigin,
+  FontStyle,
+  Granularity,
+  PhysicsEffectId,
+  PointerMode,
+  SimParams,
+  SimStats,
+} from '../types';
 import { RangeSlider } from './RangeSlider';
 
 interface ControlDrawerProps {
   open: boolean;
+  hidden?: boolean;
+  locale: Locale;
   params: SimParams;
+  stats: SimStats;
+  onSelectEffect: (id: PhysicsEffectId) => void;
   onChange: (patch: Partial<SimParams>, forceRebuild?: boolean) => void;
   onReplay: () => void;
   onNudge: () => void;
   onStepFrame: () => void;
   onResetAll: () => void;
-  onClose: () => void;
+  onToggleOpen: () => void;
 }
 
-type TabId = 'physics' | 'text' | 'stage';
+type TabId = 'effects' | 'physics' | 'text' | 'stage';
 
-const ORIGIN_OPTIONS: { id: CollapseOrigin; label: string }[] = [
-  { id: 'bottom-up', label: '底部先塌' },
-  { id: 'center-out', label: '中心裂开' },
-  { id: 'left-to-right', label: '自左向右' },
-  { id: 'top-down', label: '自上而下' },
-  { id: 'random', label: '随机酥化' },
+const ORIGIN_KEYS: CollapseOrigin[] = [
+  'bottom-up',
+  'center-out',
+  'left-to-right',
+  'top-down',
+  'random',
 ];
 
-export const ControlDrawer: React.FC<ControlDrawerProps> = ({
+export const ControlDrawer: React.FC<ControlDrawerProps> = React.memo(({
   open,
+  hidden = false,
+  locale,
   params,
+  stats,
+  onSelectEffect,
   onChange,
   onReplay,
   onNudge,
   onStepFrame,
   onResetAll,
-  onClose,
+  onToggleOpen,
 }) => {
-  const [tab, setTab] = useState<TabId>('physics');
+  const [tab, setTab] = useState<TabId>('effects');
   const [copied, setCopied] = useState(false);
 
-  const currentEffect =
-    EFFECT_LIST.find((e) => e.id === params.effect) ?? EFFECT_LIST[0];
+  const copy = UI_COPY[locale];
+
+  const currentIdx = useMemo(
+    () => Math.max(0, EFFECT_LIST.findIndex((e) => e.id === params.effect)),
+    [params.effect],
+  );
+  const currentEffect = EFFECT_LIST[currentIdx] ?? EFFECT_LIST[0];
+
+  const physicsEffects = useMemo(
+    () => EFFECT_LIST.filter((e) => e.category === 'physics'),
+    [],
+  );
+  const poetryEffects = useMemo(
+    () => EFFECT_LIST.filter((e) => e.category === 'design-poetry'),
+    [],
+  );
+
+  const handleCycleEffect = (delta: -1 | 1) => {
+    const nextIdx = (currentIdx + delta + EFFECT_LIST.length) % EFFECT_LIST.length;
+    onSelectEffect(EFFECT_LIST[nextIdx].id);
+  };
 
   const handleCopyConfig = async () => {
     try {
@@ -60,26 +98,85 @@ export const ControlDrawer: React.FC<ControlDrawerProps> = ({
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1600);
     } catch {
-      // Clipboard may be unavailable in restricted contexts
+      // Clipboard may be unavailable
     }
   };
 
+  const sampleTextForLocale = currentEffect.sampleText?.[locale];
+
   return (
-    <aside className={`drawer ${open ? 'open' : ''}`} aria-label="物理参数与文字设置">
-      <div className="drawer-header">
-        <h2 className="drawer-title">物理参数与文字定制</h2>
+    <aside
+      className={`drawer ${open ? 'open' : ''} ${hidden ? 'is-pure-hidden' : ''}`}
+      aria-label={copy.drawerAria}
+    >
+      {/* Tactile right-edge expand/collapse handle */}
+      <button
+        type="button"
+        className="drawer-edge-handle"
+        onClick={onToggleOpen}
+        title={open ? copy.btnCollapsePanel : copy.btnTuneTitle}
+        aria-label={open ? copy.btnCollapsePanel : copy.btnTuneTitle}
+        aria-expanded={open}
+      >
+        {open ? (
+          <ChevronRight size={15} />
+        ) : (
+          <>
+            <ChevronLeft size={15} />
+            <span className="edge-label">{copy.btnExpandPanel}</span>
+          </>
+        )}
+      </button>
+
+      <div className="drawer-inner">
+        <div className="drawer-header">
+        <div className="drawer-title-group">
+          <h2 className="drawer-title">{copy.drawerTitle}</h2>
+          <div className="effect-stepper">
+            <button
+              type="button"
+              className="stepper-btn"
+              onClick={() => handleCycleEffect(-1)}
+              title={copy.btnPrevEffect}
+              aria-label={copy.btnPrevEffect}
+            >
+              <ChevronLeft size={14} />
+            </button>
+            <span className="mono-num stepper-count">
+              {currentIdx + 1}/{EFFECT_LIST.length}
+            </span>
+            <button
+              type="button"
+              className="stepper-btn"
+              onClick={() => handleCycleEffect(1)}
+              title={copy.btnNextEffect}
+              aria-label={copy.btnNextEffect}
+            >
+              <ChevronRight size={14} />
+            </button>
+          </div>
+        </div>
         <button
           type="button"
           className="drawer-close"
-          onClick={onClose}
-          title="收起面板 (P)"
-          aria-label="收起面板"
+          onClick={onToggleOpen}
+          title={copy.btnCollapsePanel}
+          aria-label={copy.drawerClose}
         >
-          <X size={16} />
+          <PanelRightClose size={16} />
         </button>
       </div>
 
-      <div className="drawer-tabs" role="tablist">
+      <div className="drawer-tabs four-tabs" role="tablist">
+        <button
+          type="button"
+          role="tab"
+          aria-selected={tab === 'effects'}
+          className={`drawer-tab ${tab === 'effects' ? 'active' : ''}`}
+          onClick={() => setTab('effects')}
+        >
+          {copy.tabEffects}
+        </button>
         <button
           type="button"
           role="tab"
@@ -87,7 +184,7 @@ export const ControlDrawer: React.FC<ControlDrawerProps> = ({
           className={`drawer-tab ${tab === 'physics' ? 'active' : ''}`}
           onClick={() => setTab('physics')}
         >
-          效果与物理
+          {copy.tabPhysics}
         </button>
         <button
           type="button"
@@ -96,7 +193,7 @@ export const ControlDrawer: React.FC<ControlDrawerProps> = ({
           className={`drawer-tab ${tab === 'text' ? 'active' : ''}`}
           onClick={() => setTab('text')}
         >
-          定制文字
+          {copy.tabText}
         </button>
         <button
           type="button"
@@ -105,30 +202,109 @@ export const ControlDrawer: React.FC<ControlDrawerProps> = ({
           className={`drawer-tab ${tab === 'stage' ? 'active' : ''}`}
           onClick={() => setTab('stage')}
         >
-          交互与调试
+          {copy.tabStage}
         </button>
       </div>
 
       <div className="drawer-body">
-        {tab === 'physics' && (
+        {tab === 'effects' && (
           <>
             <div className="effect-summary">
+              {currentEffect.poemRef && (
+                <div className="poem-ref-tag">{currentEffect.poemRef[locale]}</div>
+              )}
               <p>
-                <strong>{currentEffect.name}：</strong>
-                {currentEffect.description}
+                <strong>{currentEffect.name[locale]}: </strong>
+                {currentEffect.description[locale]}
               </p>
-              <button
-                type="button"
-                className="inline-link-btn"
-                onClick={() => onChange(currentEffect.recommended, true)}
-              >
-                应用「{currentEffect.name}」推荐参数
-              </button>
+              <div className="summary-actions">
+                <button
+                  type="button"
+                  className="inline-link-btn"
+                  onClick={() => onChange(currentEffect.recommended, true)}
+                >
+                  {copy.applyRecommended}
+                </button>
+                {sampleTextForLocale && params.text !== sampleTextForLocale && (
+                  <button
+                    type="button"
+                    className="inline-link-btn"
+                    onClick={() =>
+                      onChange(
+                        {
+                          text: sampleTextForLocale,
+                          fontSize: locale === 'en' ? 46 : 52,
+                          granularity: 'char',
+                        },
+                        true,
+                      )
+                    }
+                  >
+                    {copy.useSamplePoem}
+                  </button>
+                )}
+              </div>
             </div>
 
             <div className="drawer-section">
               <div className="section-header">
-                <h3 className="section-title">快捷物理质感</h3>
+                <h3 className="section-title">{copy.groupPhysicsTitle}</h3>
+                <span className="mono-num section-count">{physicsEffects.length}</span>
+              </div>
+              <div className="effect-grid">
+                {physicsEffects.map((item) => {
+                  const active = params.effect === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      className={`effect-card ${active ? 'active' : ''}`}
+                      onClick={() => onSelectEffect(item.id)}
+                      title={item.description[locale]}
+                    >
+                      <span className="effect-card-name">{item.name[locale]}</span>
+                      <span className="effect-card-tag">{item.tag[locale]}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="section-divider" />
+
+            <div className="drawer-section">
+              <div className="section-header">
+                <h3 className="section-title">{copy.groupPoetryTitle}</h3>
+                <span className="mono-num section-count">{poetryEffects.length}</span>
+              </div>
+              <div className="effect-grid">
+                {poetryEffects.map((item) => {
+                  const active = params.effect === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      className={`effect-card ${active ? 'active' : ''}`}
+                      onClick={() => onSelectEffect(item.id)}
+                      title={
+                        item.poemRef
+                          ? `${item.poemRef[locale]}: ${item.description[locale]}`
+                          : item.description[locale]
+                      }
+                    >
+                      <span className="effect-card-name">{item.name[locale]}</span>
+                      <span className="effect-card-tag">{item.tag[locale]}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="section-divider" />
+
+            <div className="drawer-section">
+              <div className="section-header">
+                <h3 className="section-title">{copy.sectionProfiles}</h3>
               </div>
               <div className="chip-row">
                 {PHYSICS_PROFILES.map((profile) => (
@@ -138,21 +314,23 @@ export const ControlDrawer: React.FC<ControlDrawerProps> = ({
                     className="mini-chip"
                     onClick={() => onChange(profile.patch, false)}
                   >
-                    {profile.label}
+                    {profile.label[locale]}
                   </button>
                 ))}
               </div>
             </div>
+          </>
+        )}
 
-            <div className="section-divider" />
-
+        {tab === 'physics' && (
+          <>
             <div className="drawer-section">
               <div className="section-header">
-                <h3 className="section-title">触发与塌陷节奏</h3>
+                <h3 className="section-title">{copy.sectionChoreography}</h3>
               </div>
 
               <RangeSlider
-                label="触发延迟"
+                label={copy.sliderDelay}
                 value={params.delay}
                 min={0}
                 max={4}
@@ -161,7 +339,7 @@ export const ControlDrawer: React.FC<ControlDrawerProps> = ({
                 onChange={(delay) => onChange({ delay })}
               />
               <RangeSlider
-                label="蔓延时长"
+                label={copy.sliderSpread}
                 value={params.spread}
                 min={0}
                 max={4}
@@ -172,24 +350,24 @@ export const ControlDrawer: React.FC<ControlDrawerProps> = ({
 
               <div className="slider-field">
                 <div className="slider-top">
-                  <span className="slider-label">塌陷方向 / 起源</span>
+                  <span className="slider-label">{copy.labelOrigin}</span>
                 </div>
                 <div className="chip-row">
-                  {ORIGIN_OPTIONS.map((opt) => (
+                  {ORIGIN_KEYS.map((id) => (
                     <button
-                      key={opt.id}
+                      key={id}
                       type="button"
-                      className={`mini-chip ${params.collapseOrigin === opt.id ? 'active' : ''}`}
-                      onClick={() => onChange({ collapseOrigin: opt.id })}
+                      className={`mini-chip ${params.collapseOrigin === id ? 'active' : ''}`}
+                      onClick={() => onChange({ collapseOrigin: id })}
                     >
-                      {opt.label}
+                      {ORIGIN_LABELS[id][locale]}
                     </button>
                   ))}
                 </div>
               </div>
 
               <RangeSlider
-                label="触发冲击 / 剪切强度"
+                label={copy.sliderImpulse}
                 value={params.impulse}
                 min={0}
                 max={2.5}
@@ -197,13 +375,7 @@ export const ControlDrawer: React.FC<ControlDrawerProps> = ({
                 onChange={(impulse) => onChange({ impulse })}
               />
               <RangeSlider
-                label={
-                  params.effect === 'hanging-snap'
-                    ? '绳索刚度与悬滞'
-                    : params.effect === 'gravity-vortex'
-                      ? '漩涡引力与持续'
-                      : '砖缝粘连度'
-                }
+                label={getCohesionLabel(params.effect, locale)}
                 value={params.cohesion}
                 min={0}
                 max={1}
@@ -216,11 +388,11 @@ export const ControlDrawer: React.FC<ControlDrawerProps> = ({
 
             <div className="drawer-section">
               <div className="section-header">
-                <h3 className="section-title">刚体世界参数（实时生效）</h3>
+                <h3 className="section-title">{copy.sectionWorld}</h3>
               </div>
 
               <RangeSlider
-                label="垂直重力"
+                label={copy.sliderGravityY}
                 value={params.gravityY}
                 min={-1.5}
                 max={3.5}
@@ -229,7 +401,7 @@ export const ControlDrawer: React.FC<ControlDrawerProps> = ({
                 onChange={(gravityY) => onChange({ gravityY })}
               />
               <RangeSlider
-                label="水平风力 / 倾斜"
+                label={copy.sliderGravityX}
                 value={params.gravityX}
                 min={-1.5}
                 max={1.5}
@@ -238,7 +410,7 @@ export const ControlDrawer: React.FC<ControlDrawerProps> = ({
                 onChange={(gravityX) => onChange({ gravityX })}
               />
               <RangeSlider
-                label="弹性系数（反弹）"
+                label={copy.sliderRestitution}
                 value={params.restitution}
                 min={0}
                 max={0.98}
@@ -246,7 +418,7 @@ export const ControlDrawer: React.FC<ControlDrawerProps> = ({
                 onChange={(restitution) => onChange({ restitution })}
               />
               <RangeSlider
-                label="表面摩擦力"
+                label={copy.sliderFriction}
                 value={params.friction}
                 min={0}
                 max={1}
@@ -254,7 +426,7 @@ export const ControlDrawer: React.FC<ControlDrawerProps> = ({
                 onChange={(friction) => onChange({ friction })}
               />
               <RangeSlider
-                label="空气阻力"
+                label={copy.sliderAir}
                 value={params.frictionAir}
                 min={0}
                 max={0.1}
@@ -263,7 +435,7 @@ export const ControlDrawer: React.FC<ControlDrawerProps> = ({
                 onChange={(frictionAir) => onChange({ frictionAir })}
               />
               <RangeSlider
-                label="旋转扰动"
+                label={copy.sliderAngular}
                 value={params.angularJitter}
                 min={0}
                 max={1}
@@ -271,7 +443,7 @@ export const ControlDrawer: React.FC<ControlDrawerProps> = ({
                 onChange={(angularJitter) => onChange({ angularJitter })}
               />
               <RangeSlider
-                label="物理时间流速"
+                label={copy.sliderTimeScale}
                 value={params.timeScale}
                 min={0.1}
                 max={2.0}
@@ -280,7 +452,7 @@ export const ControlDrawer: React.FC<ControlDrawerProps> = ({
                 onChange={(timeScale) => onChange({ timeScale })}
               />
               <RangeSlider
-                label="碰撞体紧贴度"
+                label={copy.sliderCollider}
                 value={params.colliderScale}
                 min={0.7}
                 max={1.05}
@@ -295,33 +467,33 @@ export const ControlDrawer: React.FC<ControlDrawerProps> = ({
           <>
             <div className="drawer-section">
               <div className="section-header">
-                <h3 className="section-title">页面文字内容</h3>
+                <h3 className="section-title">{copy.sectionTextContent}</h3>
                 <span className="mono-num" style={{ color: 'var(--ink-muted)' }}>
-                  {Array.from(params.text.replace(/\s+/g, '')).length} 字
+                  {copy.charUnit(Array.from(params.text.replace(/\s+/g, '')).length)}
                 </span>
               </div>
               <textarea
                 className="text-editor"
                 value={params.text}
                 onChange={(e) => onChange({ text: e.target.value })}
-                placeholder="在这里输入或粘贴任意中英文段落，支持换行..."
+                placeholder={copy.textPlaceholder}
               />
               <div className="chip-row">
                 {TEXT_PRESETS.map((preset) => (
                   <button
                     key={preset.id}
                     type="button"
-                    className={`mini-chip ${params.text === preset.text ? 'active' : ''}`}
+                    className={`mini-chip ${params.text === preset.text[locale] ? 'active' : ''}`}
                     onClick={() =>
                       onChange({
-                        text: preset.text,
+                        text: preset.text[locale],
                         fontSize: preset.fontSize ?? params.fontSize,
                         granularity: preset.granularity ?? params.granularity,
                         fontStyle: preset.fontStyle ?? params.fontStyle,
                       })
                     }
                   >
-                    {preset.label}
+                    {preset.label[locale]}
                   </button>
                 ))}
               </div>
@@ -331,14 +503,14 @@ export const ControlDrawer: React.FC<ControlDrawerProps> = ({
 
             <div className="drawer-section">
               <div className="section-header">
-                <h3 className="section-title">刚体拆分粒度</h3>
+                <h3 className="section-title">{copy.sectionGranularity}</h3>
               </div>
               <div className="segmented">
                 {(
                   [
-                    { id: 'char', label: '按单字' },
-                    { id: 'word', label: '按词组' },
-                    { id: 'line', label: '按整行' },
+                    { id: 'char', label: copy.granChar },
+                    { id: 'word', label: copy.granWord },
+                    { id: 'line', label: copy.granLine },
                   ] as { id: Granularity; label: string }[]
                 ).map((item) => (
                   <button
@@ -355,14 +527,14 @@ export const ControlDrawer: React.FC<ControlDrawerProps> = ({
 
             <div className="drawer-section">
               <div className="section-header">
-                <h3 className="section-title">字体与对齐</h3>
+                <h3 className="section-title">{copy.sectionFontAlign}</h3>
               </div>
               <div className="segmented">
                 {(
                   [
-                    { id: 'serif', label: '宋体衬线' },
-                    { id: 'sans', label: '现代黑体' },
-                    { id: 'mono', label: '等宽机械' },
+                    { id: 'serif', label: copy.fontSerif },
+                    { id: 'sans', label: copy.fontSans },
+                    { id: 'mono', label: copy.fontMono },
                   ] as { id: FontStyle; label: string }[]
                 ).map((item) => (
                   <button
@@ -381,30 +553,30 @@ export const ControlDrawer: React.FC<ControlDrawerProps> = ({
                   className={`seg-btn ${params.textAlign === 'center' ? 'active' : ''}`}
                   onClick={() => onChange({ textAlign: 'center' })}
                 >
-                  居中排布
+                  {copy.alignCenter}
                 </button>
                 <button
                   type="button"
                   className={`seg-btn ${params.textAlign === 'left' ? 'active' : ''}`}
                   onClick={() => onChange({ textAlign: 'left' })}
                 >
-                  左对齐排布
+                  {copy.alignLeft}
                 </button>
               </div>
             </div>
 
             <div className="drawer-section">
               <RangeSlider
-                label="字号"
+                label={copy.sliderFontSize}
                 value={params.fontSize}
-                min={24}
+                min={20}
                 max={112}
                 step={2}
                 unit="px"
                 onChange={(fontSize) => onChange({ fontSize })}
               />
               <RangeSlider
-                label="字重"
+                label={copy.sliderFontWeight}
                 value={params.fontWeight}
                 min={400}
                 max={900}
@@ -412,7 +584,7 @@ export const ControlDrawer: React.FC<ControlDrawerProps> = ({
                 onChange={(fontWeight) => onChange({ fontWeight })}
               />
               <RangeSlider
-                label="行距"
+                label={copy.sliderLineHeight}
                 value={params.lineHeight}
                 min={1.05}
                 max={1.8}
@@ -420,7 +592,7 @@ export const ControlDrawer: React.FC<ControlDrawerProps> = ({
                 onChange={(lineHeight) => onChange({ lineHeight })}
               />
               <RangeSlider
-                label="字距"
+                label={copy.sliderLetterSpacing}
                 value={params.letterSpacing}
                 min={-0.04}
                 max={0.22}
@@ -434,16 +606,31 @@ export const ControlDrawer: React.FC<ControlDrawerProps> = ({
 
         {tab === 'stage' && (
           <>
+            <div className="perf-board">
+              <div className="perf-row">
+                <span>{copy.perfRow1}</span>
+                <span className="mono-num">
+                  {stats.fps}fps · {stats.physicsMs.toFixed(2)}ms · {stats.renderMs.toFixed(2)}ms
+                </span>
+              </div>
+              <div className="perf-row">
+                <span>{copy.perfRow2}</span>
+                <span className="mono-num">
+                  {copy.perfSleepLabel(stats.sleepingCount, stats.totalCount, stats.atlasSprites)}
+                </span>
+              </div>
+            </div>
+
             <div className="drawer-section">
               <div className="section-header">
-                <h3 className="section-title">鼠标交互方式</h3>
+                <h3 className="section-title">{copy.sectionPointer}</h3>
               </div>
               <div className="segmented">
                 {(
                   [
-                    { id: 'drag', label: '拖拽抛掷' },
-                    { id: 'blast', label: '点击爆裂' },
-                    { id: 'repel', label: '排斥力场' },
+                    { id: 'drag', label: copy.ptrDrag },
+                    { id: 'blast', label: copy.ptrBlast },
+                    { id: 'repel', label: copy.ptrRepel },
                   ] as { id: PointerMode; label: string }[]
                 ).map((item) => (
                   <button
@@ -462,36 +649,36 @@ export const ControlDrawer: React.FC<ControlDrawerProps> = ({
 
             <div className="drawer-section">
               <div className="section-header">
-                <h3 className="section-title">边界与调试显示</h3>
+                <h3 className="section-title">{copy.sectionBoundsDebug}</h3>
               </div>
 
               <ToggleRow
-                label="底部承重地面"
-                desc="关闭后文字会彻底掉出页面底部"
+                label={copy.toggleFloor}
+                desc={copy.toggleFloorDesc}
                 checked={params.hasFloor}
                 onToggle={(hasFloor) => onChange({ hasFloor })}
               />
               <ToggleRow
-                label="左右与顶部边界墙"
-                desc="限制文字在视口内碰撞反弹"
+                label={copy.toggleWalls}
+                desc={copy.toggleWallsDesc}
                 checked={params.hasSideWalls}
                 onToggle={(hasSideWalls) => onChange({ hasSideWalls })}
               />
               <ToggleRow
-                label="显示物理线框与速度矢量"
-                desc="查看真实刚体碰撞盒、约束连线与动量方向"
+                label={copy.toggleWireframe}
+                desc={copy.toggleWireframeDesc}
                 checked={params.showDebug}
                 onToggle={(showDebug) => onChange({ showDebug })}
               />
               <ToggleRow
-                label="微尘与碎屑"
-                desc="砖缝崩断与撞击地面时溅出细微纸灰"
+                label={copy.toggleDust}
+                desc={copy.toggleDustDesc}
                 checked={params.showDust}
                 onToggle={(showDust) => onChange({ showDust })}
               />
               <ToggleRow
-                label="落定后自动重播"
-                desc="全部静止约 2 秒后重新立墙并循环"
+                label={copy.toggleAutoReplay}
+                desc={copy.toggleAutoReplayDesc}
                 checked={params.autoReplay}
                 onToggle={(autoReplay) => onChange({ autoReplay })}
               />
@@ -501,20 +688,20 @@ export const ControlDrawer: React.FC<ControlDrawerProps> = ({
 
             <div className="drawer-section">
               <div className="section-header">
-                <h3 className="section-title">调试工具</h3>
+                <h3 className="section-title">{copy.sectionTools}</h3>
               </div>
               <div className="util-grid">
                 <button type="button" className="util-btn" onClick={onStepFrame}>
                   <SkipForward size={14} />
-                  单步推进 1 帧
+                  {copy.btnStepFrame}
                 </button>
                 <button type="button" className="util-btn" onClick={onNudge}>
                   <Zap size={14} />
-                  给废墟来一震
+                  {copy.btnShakeRubble}
                 </button>
                 <button type="button" className="util-btn" onClick={handleCopyConfig}>
                   {copied ? <Check size={14} /> : <Copy size={14} />}
-                  {copied ? '已复制 JSON' : '复制参数 JSON'}
+                  {copied ? copy.btnCopiedJson : copy.btnCopyJson}
                 </button>
                 <button
                   type="button"
@@ -522,7 +709,7 @@ export const ControlDrawer: React.FC<ControlDrawerProps> = ({
                   onClick={() => onChange({ ...DEFAULT_PARAMS, text: params.text }, true)}
                 >
                   <Sparkles size={14} />
-                  恢复物理默认
+                  {copy.btnResetPhysics}
                 </button>
               </div>
             </div>
@@ -533,19 +720,20 @@ export const ControlDrawer: React.FC<ControlDrawerProps> = ({
       <div className="drawer-footer">
         <button type="button" className="primary-btn" onClick={onReplay}>
           <RotateCcw size={14} />
-          立即重播
+          {copy.btnReplayNow}
         </button>
-        <button type="button" className="secondary-btn" onClick={onNudge} title="震动文字堆">
+        <button type="button" className="secondary-btn" onClick={onNudge} title={copy.btnShakeRubble}>
           <Zap size={14} />
-          震一下
+          {copy.btnShakeShort}
         </button>
-        <button type="button" className="secondary-btn" onClick={onResetAll} title="恢复全部默认">
-          重置
+        <button type="button" className="secondary-btn" onClick={onResetAll} title={copy.btnResetShort}>
+          {copy.btnResetShort}
         </button>
+      </div>
       </div>
     </aside>
   );
-};
+});
 
 interface ToggleRowProps {
   label: string;
