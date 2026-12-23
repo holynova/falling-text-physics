@@ -34,7 +34,7 @@ export class ParticlePool {
   private iLife = new Float32Array(MAX_INK);
   private iMaxLife = new Float32Array(MAX_INK);
   private iGravScale = new Float32Array(MAX_INK);
-  /** 0 = warm charcoal ink, 1 = warm sepia/autumn, 2 = muted vermilion accent */
+  /** 0 = charcoal/moonlight ink, 1 = sepia, 2 = vermilion ember, 3 = amber-gold spark, 4 = ash/smoke */
   private iTone = new Uint8Array(MAX_INK);
 
   // Tapered streak trails
@@ -54,8 +54,8 @@ export class ParticlePool {
   ];
   private dustBucketLen = new Int32Array(3);
 
-  private inkBuckets: Uint16Array[] = Array.from({ length: 9 }, () => new Uint16Array(MAX_INK));
-  private inkBucketLen = new Int32Array(9);
+  private inkBuckets: Uint16Array[] = Array.from({ length: 15 }, () => new Uint16Array(MAX_INK));
+  private inkBucketLen = new Int32Array(15);
 
   private trailBuckets = [
     new Uint16Array(MAX_TRAILS),
@@ -100,7 +100,7 @@ export class ParticlePool {
     alpha: number,
     maxLife: number,
     gravScale = 1,
-    tone: 0 | 1 | 2 = 0,
+    tone: 0 | 1 | 2 | 3 | 4 = 0,
   ): void {
     const idx =
       this.inkCount < MAX_INK ? this.inkCount++ : Math.floor(Math.random() * MAX_INK);
@@ -187,10 +187,14 @@ export class ParticlePool {
       const gs = this.iGravScale[k];
       let vx = this.ivx[k] * inkDamp + gravXStep * gs;
       let vy = this.ivy[k] * inkDamp + gravYStep * gs;
+      // Organic rising convection curl for buoyant embers & smoke (gravScale < 0)
+      if (gs < 0) {
+        vx += Math.sin(life * 8.5 + k * 1.73) * 0.048 * stepScale;
+      }
       let nx = this.ix[k] + vx * stepScale;
       let ny = this.iy[k] + vy * stepScale;
 
-      if (hasFloor && ny > floorY) {
+      if (hasFloor && gs >= 0 && ny > floorY) {
         ny = floorY;
         vy = -vy * 0.22;
         vx *= 0.65;
@@ -262,7 +266,7 @@ export class ParticlePool {
 
     this.inkBucketLen.fill(0);
 
-    // Single pass into 9 (3 tones x 3 alpha bands) pre-allocated bucket lists
+    // Single pass into 15 (5 tones x 3 alpha bands) pre-allocated bucket lists
     for (let i = 0; i < n; i++) {
       const fade = this.iAlpha[i] * (1 - this.iLife[i] / this.iMaxLife[i]);
       const b = fade < 0.25 ? 0 : fade < 0.56 ? 1 : 2;
@@ -273,11 +277,13 @@ export class ParticlePool {
     const palettes = [
       isDark ? '234, 228, 217' : '46, 42, 38',
       '126, 98, 72',
-      '184, 80, 56',
+      '217, 75, 38',
+      '242, 158, 36',
+      '132, 124, 116',
     ];
-    const alphas = [0.16, 0.42, 0.78];
+    const alphas = [0.18, 0.46, 0.84];
 
-    for (let slot = 0; slot < 9; slot++) {
+    for (let slot = 0; slot < 15; slot++) {
       const len = this.inkBucketLen[slot];
       if (len === 0) continue;
       const tone = (slot / 3) | 0;

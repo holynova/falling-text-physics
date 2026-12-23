@@ -261,7 +261,217 @@ export const EFFECT_LIST: EffectMeta[] = [
     },
   },
 
-  // ================= 10 Zhu Yingchun 《设计诗》 Glyph-Morphing Modes =================
+  // ================= 11 Design Poetry Optical, Blur & Burning Modes =================
+  {
+    id: 'poetry-mist-blur',
+    category: 'design-poetry',
+    name: { en: 'Mist & Focus Blur', zh: '雾化失焦' },
+    shortName: { en: 'Mist Blur', zh: '模糊' },
+    tag: { en: 'Lens Focus · Mist', zh: '光标对焦 · 迷雾' },
+    poemRef: {
+      en: 'Zhu Yingchun · Design Poetry (Sleepless Poet)',
+      zh: '朱赢椿《设计诗》·《一夜无眠的诗人》',
+    },
+    sampleText: {
+      en: `Night turns to mist,
+words drift out of focus;
+only where you look
+does ink grow sharp.`,
+      zh: `夜深得像一层雾
+眼前的字渐渐虚了
+只有目光落下的地方
+才短暂恢复清晰`,
+    },
+    description: {
+      en: '[Cursor Lens Focus] Floating letters progressively blur and fade by distance; move your cursor like a camera lens to pull words into crisp focus.',
+      zh: '【光标对焦·模糊】文字松脱漂浮并按距离渐进模糊变浅；移动鼠标如镜头对焦环，靠近光标的字瞬间锐利清晰。',
+    },
+    hint: {
+      en: 'Sweep your cursor across the floating text to pull letters into sharp focus',
+      zh: '在页面上缓慢移动鼠标，感受离焦点越远文字越模糊变浅的景深',
+    },
+    recommended: {
+      delay: 1.0,
+      spread: 1.7,
+      collapseOrigin: 'random',
+      impulse: 0.55,
+      cohesion: 0.68,
+      gravityY: 0.08,
+      gravityX: 0,
+      restitution: 0.55,
+      friction: 0.15,
+      frictionAir: 0.028,
+      angularJitter: 0.28,
+    },
+  },
+  {
+    id: 'poetry-depth-breathe',
+    category: 'design-poetry',
+    name: { en: 'Depth Breathing', zh: '景深呼吸' },
+    shortName: { en: 'Depth', zh: '景深' },
+    tag: { en: 'Near/Far Z · Bokeh', zh: '忽前忽后 · 虚实' },
+    poemRef: {
+      en: 'Zhu Yingchun · Design Poetry (Distance & Dream)',
+      zh: '朱赢椿《设计诗》·《距离》',
+    },
+    sampleText: {
+      en: `Words breathe forward
+toward the glass,
+then drift back into haze,
+sharp only in passing.`,
+      zh: `字迹向屏幕前浮近
+放大成柔焦虚影
+又缓缓退入纸背深处
+只在经过焦面时清晰`,
+    },
+    description: {
+      en: '[Near/Far Z-Oscillation] Letters float forward toward the screen (larger, soft foreground bokeh) and recede into paper depth (smaller, hazy), snapping razor-sharp as they cross the focal plane.',
+      zh: '【忽前忽后·虚实交替】每个字在垂直屏幕的 Z 轴上起伏游动：扑近时放大成前景虚化，退远时缩小变淡，经过焦面的一瞬清晰锐利。',
+    },
+    hint: {
+      en: 'Move your pointer up/down to shift the focal depth plane in real time',
+      zh: '上下移动鼠标可实时调节焦平面远近，将前景或背景文字拉回清晰',
+    },
+    recommended: {
+      delay: 1.0,
+      spread: 1.5,
+      collapseOrigin: 'random',
+      impulse: 0.5,
+      cohesion: 0.72,
+      gravityY: 0.04,
+      gravityX: 0,
+      restitution: 0.5,
+      friction: 0.14,
+      frictionAir: 0.024,
+      angularJitter: 0.22,
+    },
+  },
+  {
+    id: 'poetry-focus-wave',
+    category: 'design-poetry',
+    name: { en: 'Focus Sweep', zh: '焦面扫掠' },
+    shortName: { en: 'Rack Focus', zh: '扫焦' },
+    tag: { en: 'Wave Clear ↔ Blur', zh: '明晰波 · 反复虚实' },
+    poemRef: {
+      en: 'Zhu Yingchun · Design Poetry (Dream Switch)',
+      zh: '朱赢椿《设计诗》·《梦的开关》',
+    },
+    sampleText: {
+      en: `A quiet lens sweeps
+across drifting ink,
+waking one line clear
+while others blur to mist.`,
+      zh: `一道看不见的焦面
+在飘散的字间来回扫掠
+掠过之处清清楚楚
+其余便化作朦胧梦境`,
+    },
+    description: {
+      en: '[Traveling Rack-Focus Wave] An optical focal band sweeps continuously across drifting words, repeatedly cycling every letter between crystalline sharpness and dreamy bokeh blur.',
+      zh: '【动态扫焦·忽清忽糊】一道柔和的电影级焦面波在画布间持续来回游走，让文字反复在锐利清晰与深层朦胧虚化之间自然流转。',
+    },
+    hint: {
+      en: 'Adjust Depth Blur Intensity to narrow or deepen the traveling focus wave',
+      zh: '调节「景深模糊强度」可改变清晰焦带宽度与前后虚化深度',
+    },
+    recommended: {
+      delay: 1.0,
+      spread: 1.4,
+      collapseOrigin: 'left-to-right',
+      impulse: 0.58,
+      cohesion: 0.76,
+      gravityY: 0.24,
+      gravityX: 0,
+      restitution: 0.42,
+      friction: 0.34,
+      frictionAir: 0.026,
+      angularJitter: 0.26,
+    },
+  },
+  {
+    id: 'poetry-z-tumble',
+    category: 'design-poetry',
+    name: { en: 'Depth Plunge', zh: '纵深散落' },
+    shortName: { en: 'Z-Plunge', zh: '纵深' },
+    tag: { en: '2.5D Burst · Bokeh', zh: '扑面放大 · 远景消隐' },
+    poemRef: {
+      en: 'Zhu Yingchun · Design Poetry (Mid-Air Fright)',
+      zh: '朱赢椿《设计诗》·《空中惊魂》',
+    },
+    sampleText: {
+      en: `Some letters leap
+straight toward your eyes,
+others fall deep
+into distant fog.`,
+      zh: `有些字迎面扑向屏幕
+化作巨大的近景柔焦
+另一些坠进纸页深处
+缩成遥远模糊的微点`,
+    },
+    description: {
+      en: '[2.5D Depth Scatter] After 1 s, letters burst into three-dimensional depth—some plunging toward the viewer in huge foreground bokeh while others tumble deep into tiny hazy background layers.',
+      zh: '【2.5D 纵深散落】1 秒后文字朝屏幕内外三维纵深崩散：扑向眼前者巨大虚化，坠入深处者缩小朦胧，交错碰撞层叠。',
+    },
+    hint: {
+      en: 'Click anywhere or hit Shake to send letters plunging across depth planes again',
+      zh: '点「震一下」或拖拽文字，感受前景大虚化与远景微焦的立体层次',
+    },
+    recommended: {
+      delay: 1.0,
+      spread: 1.15,
+      collapseOrigin: 'center-out',
+      impulse: 0.85,
+      cohesion: 0.72,
+      gravityY: 0.78,
+      gravityX: 0,
+      restitution: 0.44,
+      friction: 0.4,
+      frictionAir: 0.016,
+      angularJitter: 0.44,
+    },
+  },
+  {
+    id: 'poetry-burn',
+    category: 'design-poetry',
+    name: { en: 'Burning Words', zh: '焚字成灰' },
+    shortName: { en: 'Burn', zh: '燃烧' },
+    tag: { en: 'Ember · Ash', zh: '火苗 · 热升 · 灰烬' },
+    poemRef: {
+      en: 'Zhu Yingchun · Design Poetry (Paper & Ember)',
+      zh: '朱赢椿《设计诗》·《火与灰》',
+    },
+    sampleText: {
+      en: `A quiet spark catches
+the bottom line first;
+letters glow like embers,
+lift in heat, and turn to ash.`,
+      zh: `一点火苗从纸脚燃起
+墨迹泛出炽热余烬
+借着热浪轻轻浮起
+终在风中化作飞灰`,
+    },
+    description: {
+      en: '[Combustion · Thermal Updraft · Ash] Fire licks up the poem from below: glyphs ignite into glowing amber-vermilion embers, lift on real convective updrafts, and crumble into drifting ash.',
+      zh: '【燃烧·余烬·热升灰烬】火舌从底行向上蔓延，文字先燃出炽热红橙余烬与火星，受真实热对流上升力微微托起，终化作轻盈飞灰飘散。',
+    },
+    hint: {
+      en: 'Click or drag near unburnt letters to spark new flames directly',
+      zh: '点击或划过尚未燃烧的文字，可直接引燃新的火点',
+    },
+    recommended: {
+      delay: 1.0,
+      spread: 2.1,
+      collapseOrigin: 'bottom-up',
+      impulse: 0.78,
+      cohesion: 0.62,
+      gravityY: 0.42,
+      gravityX: 0.08,
+      restitution: 0.16,
+      friction: 0.45,
+      frictionAir: 0.032,
+      angularJitter: 0.34,
+    },
+  },
   {
     id: 'poetry-dissolve',
     category: 'design-poetry',
@@ -302,48 +512,6 @@ and drift as dust.`,
       friction: 0.45,
       frictionAir: 0.036,
       angularJitter: 0.25,
-    },
-  },
-  {
-    id: 'poetry-ink-bleed',
-    category: 'design-poetry',
-    name: { en: 'Ink Bleed & Bold', zh: '洇墨加粗' },
-    shortName: { en: 'Ink Bold', zh: '洇粗' },
-    tag: { en: 'Bold · Heavy Mass', zh: '变深 · 加粗' },
-    poemRef: {
-      en: 'Zhu Yingchun · Design Poetry (Ink Density)',
-      zh: '朱赢椿《设计诗》·《墨色浓淡》',
-    },
-    sampleText: {
-      en: `Ink soaks deeper
-into damp paper,
-growing bolder,
-too heavy to stay.`,
-      zh: `墨汁落在宣纸上
-一笔比一笔更深
-越洇越粗越沉重
-终于坠落纸底`,
-    },
-    description: {
-      en: '[Darken · Bold · Heavier Mass] Letters soak ink like wet Xuan paper—visibly thickening and growing real mass until they crash and splatter.',
-      zh: '【变深·加粗·增重】文字像落入湿宣纸般持续吸墨变深、笔画明显加粗晕开，真实物理质量同步加重并沉重砸落。',
-    },
-    hint: {
-      en: 'Increase Ink Bleed to swell glyphs darker and trigger wet ink splatters on impact',
-      zh: '调大「洇墨浓度」让字迹更快变黑加粗，落地时还会溅出墨点',
-    },
-    recommended: {
-      delay: 1.0,
-      spread: 1.65,
-      collapseOrigin: 'top-down',
-      impulse: 0.65,
-      cohesion: 0.68,
-      gravityY: 1.38,
-      gravityX: 0,
-      restitution: 0.14,
-      friction: 0.72,
-      frictionAir: 0.006,
-      angularJitter: 0.24,
     },
   },
   {
@@ -389,90 +557,6 @@ and pile anew.`,
     },
   },
   {
-    id: 'poetry-mist-blur',
-    category: 'design-poetry',
-    name: { en: 'Mist & Focus Blur', zh: '雾化失焦' },
-    shortName: { en: 'Mist Blur', zh: '模糊' },
-    tag: { en: 'Lens Blur · Mist', zh: '模糊 · 对焦' },
-    poemRef: {
-      en: 'Zhu Yingchun · Design Poetry (Sleepless Poet)',
-      zh: '朱赢椿《设计诗》·《一夜无眠的诗人》',
-    },
-    sampleText: {
-      en: `Night turns to mist,
-words drift out of focus;
-only where you look
-does ink grow sharp.`,
-      zh: `夜深得像一层雾
-眼前的字渐渐虚了
-只有目光落下的地方
-才短暂恢复清晰`,
-    },
-    description: {
-      en: '[Blur · Fade · Optical Focus] Floating letters progressively blur and fade by depth; move your cursor like a lens focus ring to sharpen them.',
-      zh: '【模糊·变浅·对焦】文字松脱漂浮并按景深渐进模糊变浅；移动鼠标如镜头对焦环，靠近光标的字瞬间锐利清晰。',
-    },
-    hint: {
-      en: 'Sweep your cursor across the floating text to pull letters into sharp focus',
-      zh: '在页面上缓慢移动鼠标，感受离焦点越远文字越模糊变浅的景深',
-    },
-    recommended: {
-      delay: 1.0,
-      spread: 1.7,
-      collapseOrigin: 'random',
-      impulse: 0.55,
-      cohesion: 0.65,
-      gravityY: 0.08,
-      gravityX: 0,
-      restitution: 0.55,
-      friction: 0.15,
-      frictionAir: 0.028,
-      angularJitter: 0.28,
-    },
-  },
-  {
-    id: 'poetry-tremor-ghost',
-    category: 'design-poetry',
-    name: { en: 'Tremor & Ghosts', zh: '颤抖重影' },
-    shortName: { en: 'Tremor', zh: '重影' },
-    tag: { en: 'Double Vision', zh: '重影 · 震颤' },
-    poemRef: {
-      en: 'Zhu Yingchun · Design Poetry (I Made the World Tremble)',
-      zh: '朱赢椿《设计诗》·《我让整个世界颤抖》',
-    },
-    sampleText: {
-      en: `One small footstep
-shakes the whole page;
-double shadows tremble
-until the floor gives.`,
-      zh: `我轻轻跺了跺脚
-整页纸开始发抖
-字迹裂出重重虚影
-连地面也在摇晃`,
-    },
-    description: {
-      en: '[Double-Vision · Light/Dark Pulse] Glyphs split into trembling ghost echoes with pulsing ink contrast before tumbling onto a shaking floor.',
-      zh: '【重影·忽深忽浅·震颤】每个字先裂出多层半透明错位重影并随震幅忽深忽浅、加粗发虚，随后大批滑落震颤。',
-    },
-    hint: {
-      en: 'Increase Impulse to widen double-vision ghost separation and ground tremors',
-      zh: '调大「触发强度」可增强重影分离度与地面余震幅度',
-    },
-    recommended: {
-      delay: 1.0,
-      spread: 1.9,
-      collapseOrigin: 'bottom-up',
-      impulse: 1.2,
-      cohesion: 0.55,
-      gravityY: 1.22,
-      gravityX: 0,
-      restitution: 0.32,
-      friction: 0.5,
-      frictionAir: 0.007,
-      angularJitter: 0.45,
-    },
-  },
-  {
     id: 'poetry-rain-fade',
     category: 'design-poetry',
     name: { en: 'Rain Wash Fade', zh: '淋雨褪色' },
@@ -512,48 +596,6 @@ back into blank white.`,
       friction: 0.52,
       frictionAir: 0.015,
       angularJitter: 0.22,
-    },
-  },
-  {
-    id: 'poetry-press-squash',
-    category: 'design-poetry',
-    name: { en: 'Crush & Squash', zh: '重压变形' },
-    shortName: { en: 'Squash', zh: '压扁' },
-    tag: { en: 'Flatten · Bold', zh: '压扁 · 变黑' },
-    poemRef: {
-      en: 'Zhu Yingchun · Design Poetry (Before & After / Bus Ride)',
-      zh: '朱赢椿《设计诗》·《婚前婚后的人》/《一小时车程》',
-    },
-    sampleText: {
-      en: `Once free and tall,
-now pressed flat,
-crowded into a corner,
-darker under weight.`,
-      zh: `原本舒展的笔画
-被生活压得扁扁的
-撞进角落挤成一团
-越压越黑越沉重`,
-    },
-    description: {
-      en: '[Squash · Widen · Bolden] Heavy pressure and a sudden lateral slam visibly flatten, widen, and darken colliding glyphs before elastic recovery.',
-      zh: '【压扁·加粗·变深】重压与急刹挤压袭来，文字随真实撞击与挤压力压扁拉宽、笔画同步加粗变黑，松压后缓弹。',
-    },
-    hint: {
-      en: 'Every hard impact dynamically squashes glyphs wide and imprints bold weight',
-      zh: '每次猛烈撞击地面或侧壁，文字都会实时压扁变宽并加粗变深',
-    },
-    recommended: {
-      delay: 1.0,
-      spread: 0.85,
-      collapseOrigin: 'left-to-right',
-      impulse: 1.35,
-      cohesion: 0.65,
-      gravityY: 1.45,
-      gravityX: 0,
-      restitution: 0.26,
-      friction: 0.48,
-      frictionAir: 0.006,
-      angularJitter: 0.34,
     },
   },
   {
@@ -729,16 +771,16 @@ and the base begins to give way.`,
     text: {
       en: `All that is solid melts into air, yet before the fall words stood still.
 Tracking is mortar, leading is beam; order and gravity quietly collide.
-Ink dissolves into dust and soaks heavy into damp paper sheets.
-Glyphs fracture into raw strokes and drift softly into hazy mist.
-Rain washes type pale while pressure flattens every tumbling edge.
+Ink dissolves into dust while embers lift burning words into drifting ash.
+Glyphs fracture into raw strokes and breathe softly across optical depth.
+Rain washes type pale as traveling focus sweeps between crisp and mist.
 Two hundred rigid bodies colliding smoothly at sixty frames a second.`,
       zh: `一切坚固的东西终将烟消云散但在坠落之前立于纸上
 字距是灰缝行距是横梁秩序与重力在白纸上悄然博弈
-墨色慢慢溶解化作细尘宣纸吸墨越来越黑越来越沉重
+墨色慢慢溶解化作细尘火苗舔舐字脚化作热升飞灰
 拆开偏旁与笔画方块字碎成部件在纸底重新碰撞堆叠
-雾化失焦里唯有目光落处清晰重影颤抖着连地面摇晃
-细雨冲淡了字迹重压把笔画压扁秋风吹枯了旧褐边角
+景深呼吸里忽前忽后扫焦波在清晰与迷雾之间流转
+细雨冲淡了字迹秋风吹枯了旧褐边角倒影在水面晕开
 两百余块真实刚体同时碰撞形变依然丝滑稳帧如初见`,
     },
     fontSize: 26,

@@ -7,14 +7,15 @@ export type PhysicsEffectId =
   | 'hanging-snap'
   | 'gravity-vortex'
   | 'zero-gravity'
-  // 10 Zhu Yingchun 《设计诗》 Glyph-Morphing + Physics Modes
-  | 'poetry-dissolve'
-  | 'poetry-ink-bleed'
-  | 'poetry-fracture'
+  // 11 Zhu Yingchun 《设计诗》 Optical, Blur, Burning & Morphing Modes
   | 'poetry-mist-blur'
-  | 'poetry-tremor-ghost'
+  | 'poetry-depth-breathe'
+  | 'poetry-focus-wave'
+  | 'poetry-z-tumble'
+  | 'poetry-burn'
+  | 'poetry-dissolve'
+  | 'poetry-fracture'
   | 'poetry-rain-fade'
-  | 'poetry-press-squash'
   | 'poetry-power-out'
   | 'poetry-mirror-melt'
   | 'poetry-autumn-fade';

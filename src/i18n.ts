@@ -59,10 +59,9 @@ export const UI_COPY = {
     sliderCohesionHanging: 'Cord Stiffness & Hang',
     sliderCohesionVortex: 'Vortex Pull & Duration',
     sliderCohesionDissolve: 'Ink Dissolve Rate',
-    sliderCohesionBleed: 'Ink Bleed & Weight',
-    sliderCohesionBlur: 'Mist Blur Intensity',
+    sliderCohesionBlur: 'Depth Blur Intensity',
+    sliderCohesionBurn: 'Combustion & Updraft',
     sliderCohesionRain: 'Rain Wash Fade Rate',
-    sliderCohesionPress: 'Compression Deformation',
     sliderGravityY: 'Vertical Gravity',
     sliderGravityX: 'Horizontal Wind / Tilt',
     sliderRestitution: 'Restitution (Bounce)',
@@ -189,10 +188,9 @@ export const UI_COPY = {
     sliderCohesionHanging: '绳索刚度与悬滞',
     sliderCohesionVortex: '引力吸附强度',
     sliderCohesionDissolve: '溶解化墨速率',
-    sliderCohesionBleed: '洇墨加粗浓度',
-    sliderCohesionBlur: '雾化模糊强度',
+    sliderCohesionBlur: '景深模糊强度',
+    sliderCohesionBurn: '燃烧速度与热升力',
     sliderCohesionRain: '雨水冲淡速率',
-    sliderCohesionPress: '受压形变强度',
     sliderGravityY: '垂直重力',
     sliderGravityX: '水平风力 / 倾斜',
     sliderRestitution: '弹性系数（反弹）',
@@ -287,14 +285,15 @@ export function getCohesionLabel(effect: PhysicsEffectId, locale: Locale): strin
       return c.sliderCohesionVortex;
     case 'poetry-dissolve':
       return c.sliderCohesionDissolve;
-    case 'poetry-ink-bleed':
-      return c.sliderCohesionBleed;
     case 'poetry-mist-blur':
+    case 'poetry-depth-breathe':
+    case 'poetry-focus-wave':
+    case 'poetry-z-tumble':
       return c.sliderCohesionBlur;
+    case 'poetry-burn':
+      return c.sliderCohesionBurn;
     case 'poetry-rain-fade':
       return c.sliderCohesionRain;
-    case 'poetry-press-squash':
-      return c.sliderCohesionPress;
     default:
       return c.sliderCohesionDefault;
   }

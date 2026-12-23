@@ -1,6 +1,13 @@
 import type { GlyphToken } from '../types';
 
-export type GlyphVariant = 'normal' | 'blurSoft' | 'blurHeavy' | 'heavyBold' | 'sepia';
+export type GlyphVariant =
+  | 'normal'
+  | 'blurSoft'
+  | 'blurHeavy'
+  | 'blurDeep'
+  | 'ember'
+  | 'ash'
+  | 'sepia';
 
 export interface GlyphSprite {
   pageIndex: number;
@@ -41,11 +48,11 @@ const SPRITE_PAD = 4;
 
 /**
  * Offscreen HiDPI glyph sprite atlas supporting:
- * 1. Pre-baked optical variants (normal, soft blur, heavy blur, ink-bleed bold, sepia)
- *    so per-glyph blurring & thickening run at 0.15ms via GPU ImageBitmap blitting
- *    with ZERO per-frame ctx.filter lag.
+ * 1. Pre-baked optical variants (normal, soft/heavy/deep bokeh blur, glowing ember,
+ *    fragile burnt ash, sepia) so per-glyph optical & combustion effects run at
+ *    ~0.15ms via GPU ImageBitmap blitting with ZERO per-frame ctx.filter lag.
  * 2. Real stroke-level glyph slicing into independent physical shard sprites.
- * 3. Real glyph ink-pixel sampling for authentic stroke-origin dissolution.
+ * 3. Real glyph ink-pixel sampling for authentic stroke-origin dissolution & embers.
  */
 export class GlyphAtlas {
   private pages: AtlasPage[] = [];
@@ -126,13 +133,17 @@ export class GlyphAtlas {
     if (existing) return existing;
 
     const extraMargin =
-      variant === 'blurHeavy'
-        ? 18
-        : variant === 'blurSoft'
-          ? 10
-          : variant === 'heavyBold'
-            ? 10
-            : 4;
+      variant === 'blurDeep'
+        ? 26
+        : variant === 'blurHeavy'
+          ? 18
+          : variant === 'ember'
+            ? 14
+            : variant === 'blurSoft'
+              ? 10
+              : variant === 'ash'
+                ? 8
+                : 4;
 
     const dw = Math.ceil(token.width + (SPRITE_PAD + extraMargin) * 2);
     const dh = Math.ceil(token.height + (SPRITE_PAD + extraMargin) * 2);
@@ -172,24 +183,39 @@ export class GlyphAtlas {
       ctx.filter = 'blur(6.5px)';
       ctx.fillStyle = color;
       ctx.fillText(token.text, drawX, drawY);
-    } else if (variant === 'heavyBold') {
-      // Deeper wet sumi ink (#1B1815) so bolding/ink-bleed visibly DARKENS from warm charcoal!
-      const wetInk = '#1B1815';
-      const strokeW = Math.max(2.4, Math.min(8, token.height * 0.1));
+    } else if (variant === 'blurDeep') {
+      ctx.filter = 'blur(11.5px)';
+      ctx.fillStyle = color;
+      ctx.fillText(token.text, drawX, drawY);
+    } else if (variant === 'ember') {
+      // Pre-baked incandescent combustion glow (outer flame halo + vermilion core + amber edge)
       ctx.save();
-      ctx.filter = 'blur(1.8px)';
-      ctx.globalAlpha = 0.55;
-      ctx.strokeStyle = wetInk;
-      ctx.lineWidth = strokeW * 1.45;
+      ctx.filter = 'blur(5.5px)';
+      ctx.globalAlpha = 0.72;
+      ctx.fillStyle = '#EA580C';
+      ctx.fillText(token.text, drawX, drawY);
+      ctx.restore();
+
+      ctx.save();
+      ctx.filter = 'blur(1.4px)';
+      ctx.globalAlpha = 0.88;
+      ctx.strokeStyle = '#DC461F';
+      ctx.lineWidth = Math.max(1.8, Math.min(4.6, token.height * 0.045));
       ctx.lineJoin = 'round';
       ctx.strokeText(token.text, drawX, drawY);
       ctx.restore();
 
-      ctx.strokeStyle = wetInk;
-      ctx.lineWidth = strokeW;
+      ctx.fillStyle = '#B83418';
+      ctx.fillText(token.text, drawX, drawY);
+
+      ctx.globalAlpha = 0.82;
+      ctx.strokeStyle = '#F59E0B';
+      ctx.lineWidth = Math.max(0.8, Math.min(2.2, token.height * 0.018));
       ctx.lineJoin = 'round';
       ctx.strokeText(token.text, drawX, drawY);
-      ctx.fillStyle = wetInk;
+    } else if (variant === 'ash') {
+      ctx.filter = 'blur(1.4px)';
+      ctx.fillStyle = '#8A827A';
       ctx.fillText(token.text, drawX, drawY);
     } else if (variant === 'sepia') {
       ctx.fillStyle = '#7E6248';
@@ -487,7 +513,7 @@ export class GlyphAtlas {
       }
     }
 
-    if (this.pages.length >= 10) {
+    if (this.pages.length >= 14) {
       this.clear();
     }
 
